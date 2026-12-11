@@ -1,0 +1,617 @@
+diff --git a/knowledge/REQUIREMENT_CONTRACT.md b/knowledge/REQUIREMENT_CONTRACT.md
+index 8787a7c..08f3be5 100644
+--- a/knowledge/REQUIREMENT_CONTRACT.md
++++ b/knowledge/REQUIREMENT_CONTRACT.md
+@@ -1,2 +1,7 @@
+ # Public draft contract
+-JSON Schema and semantic validator are implemented for draft-only work. Reject approved status, non-null approval, unknown fields, stale revision, unknown modules, duplicate task IDs, missing dependencies and cycles. Example is synthetic and never executable. Actual approval and Jira materialization require a private canonical store and separate implementation. Run node scripts/validate-requirement.cjs templates/requirement.draft.json and node tests/contracts.cjs.
+\ No newline at end of file
++JSON Schema and semantic validator are implemented for draft-only work. Reject approved status, non-null approval, unknown fields, stale revision, unknown modules, duplicate task IDs, missing dependencies and cycles. Example is synthetic and never executable. Actual approval and Jira materialization require a private canonical store and separate implementation. Run node scripts/validate-requirement.cjs templates/requirement.draft.json and node tests/contracts.cjs.
++# Approved Contract V2 (Executable Requirements)
++Schema `schemas/approved-requirement.schema.json` defines immutable approved requirements stored under `requirements/approved/{projectId}/{requirementId}/vNNNN.json`.
++- Preserves `schemas/requirement.schema.json` and `scripts/validate-requirement.cjs` unchanged for public drafts.
++- Requires canonical SHA-256 `payloadHash` (excluding top-level `payloadHash` and `approval`), explicit `approval` metadata, `supersedesVersion` rules, and DAG dependency checks.
++- Validate with `node scripts/validate-approved-requirement.cjs templates/requirement.approved.example.json` and `node tests/contracts-v2.cjs`.
+\ No newline at end of file
+diff --git a/requirements/approved/.gitkeep b/requirements/approved/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/requirements/drafts/.gitkeep b/requirements/drafts/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/schemas/approved-requirement.schema.json b/schemas/approved-requirement.schema.json
+new file mode 100644
+index 0000000..c054ecd
+--- /dev/null
++++ b/schemas/approved-requirement.schema.json
+@@ -0,0 +1,243 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "title": "Approved Executable Requirement Contract V2",
++  "description": "Immutable approved requirement contract for Factory Central V2.0 Requirement Synchronization.",
++  "type": "object",
++  "properties": {
++    "schemaVersion": {
++      "const": "2.0"
++    },
++    "id": {
++      "type": "string",
++      "pattern": "^REQ-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
++    },
++    "version": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "status": {
++      "const": "approved"
++    },
++    "projectId": {
++      "type": "string",
++      "minLength": 1
++    },
++    "title": {
++      "type": "string",
++      "minLength": 1
++    },
++    "objective": {
++      "type": "string",
++      "minLength": 1
++    },
++    "scope": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "outOfScope": {
++      "type": "array",
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "sourceRepository": {
++      "type": "string",
++      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
++    },
++    "sourceCommit": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{40}$"
++    },
++    "knowledgeRevision": {
++      "type": "integer",
++      "minimum": 1
++    },
++    "functionalRequirements": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "technicalRequirements": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "impactedModules": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "acceptanceCriteria": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "testingRequirements": {
++      "type": "array",
++      "minItems": 1,
++      "items": {
++        "type": "string",
++        "minLength": 1
++      }
++    },
++    "supersedesVersion": {
++      "type": ["integer", "null"],
++      "minimum": 1
++    },
++    "tasks": {
++      "type": "array",
++      "minItems": 1,
++      "maxItems": 50,
++      "items": {
++        "type": "object",
++        "properties": {
++          "id": {
++            "type": "string",
++            "pattern": "^TASK-[0-9]{3,}$"
++          },
++          "title": {
++            "type": "string",
++            "minLength": 1
++          },
++          "description": {
++            "type": "string",
++            "minLength": 1
++          },
++          "technicalInstructions": {
++            "type": "array",
++            "minItems": 1,
++            "items": {
++              "type": "string",
++              "minLength": 1
++            }
++          },
++          "impactedModules": {
++            "type": "array",
++            "minItems": 1,
++            "items": {
++              "type": "string",
++              "minLength": 1
++            }
++          },
++          "acceptanceCriteria": {
++            "type": "array",
++            "minItems": 1,
++            "items": {
++              "type": "string",
++              "minLength": 1
++            }
++          },
++          "testingRequirements": {
++            "type": "array",
++            "minItems": 1,
++            "items": {
++              "type": "string",
++              "minLength": 1
++            }
++          },
++          "dependsOn": {
++            "type": "array",
++            "uniqueItems": true,
++            "items": {
++              "type": "string",
++              "pattern": "^TASK-[0-9]{3,}$"
++            }
++          }
++        },
++        "required": [
++          "id",
++          "title",
++          "description",
++          "technicalInstructions",
++          "impactedModules",
++          "acceptanceCriteria",
++          "testingRequirements",
++          "dependsOn"
++        ],
++        "additionalProperties": false
++      }
++    },
++    "payloadHash": {
++      "type": "string",
++      "pattern": "^[a-f0-9]{64}$"
++    },
++    "approval": {
++      "type": "object",
++      "properties": {
++        "approvedBy": {
++          "type": "string",
++          "minLength": 1
++        },
++        "approvedAt": {
++          "type": "string",
++          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
++        },
++        "channel": {
++          "type": "string",
++          "minLength": 1
++        },
++        "publisherLogin": {
++          "type": "string",
++          "minLength": 1
++        },
++        "approvalReference": {
++          "type": "string",
++          "minLength": 1
++        },
++        "rationale": {
++          "type": "string",
++          "minLength": 1
++        }
++      },
++      "required": [
++        "approvedBy",
++        "approvedAt",
++        "channel",
++        "publisherLogin",
++        "approvalReference"
++      ],
++      "additionalProperties": false
++    }
++  },
++  "required": [
++    "schemaVersion",
++    "id",
++    "version",
++    "status",
++    "projectId",
++    "title",
++    "objective",
++    "scope",
++    "outOfScope",
++    "sourceRepository",
++    "sourceCommit",
++    "knowledgeRevision",
++    "functionalRequirements",
++    "technicalRequirements",
++    "impactedModules",
++    "acceptanceCriteria",
++    "testingRequirements",
++    "supersedesVersion",
++    "tasks",
++    "payloadHash",
++    "approval"
++  ],
++  "additionalProperties": false
++}
+diff --git a/scripts/validate-approved-requirement.cjs b/scripts/validate-approved-requirement.cjs
+new file mode 100644
+index 0000000..a4970d2
+--- /dev/null
++++ b/scripts/validate-approved-requirement.cjs
+@@ -0,0 +1,200 @@
++const crypto = require("node:crypto");
++
++const EXCLUDED_TOP_LEVEL_HASH_FIELDS = new Set(["payloadHash", "approval"]);
++
++function sortObjectKeys(value, isTopLevel = false) {
++  if (Array.isArray(value)) {
++    return value.map((item) => sortObjectKeys(item, false));
++  }
++  if (value && typeof value === "object") {
++    const sorted = {};
++    const keys = Object.keys(value)
++      .filter((k) => !isTopLevel || !EXCLUDED_TOP_LEVEL_HASH_FIELDS.has(k))
++      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
++    for (const k of keys) {
++      sorted[k] = sortObjectKeys(value[k], false);
++    }
++    return sorted;
++  }
++  return value;
++}
++
++function canonicalizeForHash(doc) {
++  return JSON.stringify(sortObjectKeys(doc, true));
++}
++
++function computePayloadHash(doc) {
++  return crypto.createHash("sha256").update(canonicalizeForHash(doc), "utf8").digest("hex");
++}
++
++function validateShape(schema, value, path = "$") {
++  if ("const" in schema && value !== schema.const) {
++    throw new Error(`${path} invalid constant (expected ${JSON.stringify(schema.const)})`);
++  }
++
++  const expectedTypes = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
++  if (expectedTypes.length > 0) {
++    const matchesNull = expectedTypes.includes("null") && value === null;
++    const matchesObject = expectedTypes.includes("object") && value !== null && typeof value === "object" && !Array.isArray(value);
++    const matchesArray = expectedTypes.includes("array") && Array.isArray(value);
++    const matchesString = expectedTypes.includes("string") && typeof value === "string";
++    const matchesInteger = expectedTypes.includes("integer") && Number.isInteger(value);
++
++    if (!matchesNull && !matchesObject && !matchesArray && !matchesString && !matchesInteger) {
++      throw new Error(`${path} expected type ${expectedTypes.join("|")}`);
++    }
++  }
++
++  if (value === null) {
++    return;
++  }
++
++  if (typeof value === "object" && !Array.isArray(value)) {
++    for (const req of schema.required || []) {
++      if (!Object.hasOwn(value, req)) {
++        throw new Error(`${path} missing required field '${req}'`);
++      }
++    }
++    if (schema.additionalProperties === false) {
++      for (const key of Object.keys(value)) {
++        if (!Object.hasOwn(schema.properties || {}, key)) {
++          throw new Error(`${path} unexpected property '${key}'`);
++        }
++      }
++    }
++    for (const key of Object.keys(value)) {
++      if (schema.properties && Object.hasOwn(schema.properties, key)) {
++        validateShape(schema.properties[key], value[key], `${path}.${key}`);
++      }
++    }
++  } else if (Array.isArray(value)) {
++    if (schema.minItems !== undefined && value.length < schema.minItems) {
++      throw new Error(`${path} requires at least ${schema.minItems} item(s)`);
++    }
++    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
++      throw new Error(`${path} exceeds maxItems ${schema.maxItems}`);
++    }
++    if (schema.uniqueItems && new Set(value).size !== value.length) {
++      throw new Error(`${path} contains duplicate items`);
++    }
++    value.forEach((item, index) => validateShape(schema.items, item, `${path}[${index}]`));
++  } else if (typeof value === "string") {
++    if (schema.minLength !== undefined && value.trim().length < schema.minLength) {
++      throw new Error(`${path} string shorter than minLength ${schema.minLength}`);
++    }
++    if (schema.pattern && !new RegExp(schema.pattern).test(value)) {
++      throw new Error(`${path} failed pattern ${schema.pattern}`);
++    }
++  } else if (Number.isInteger(value)) {
++    if (schema.minimum !== undefined && value < schema.minimum) {
++      throw new Error(`${path} integer < minimum ${schema.minimum}`);
++    }
++  }
++}
++
++function validateApprovedRequirement(doc, schema, knowledgeManifest = null) {
++  validateShape(schema, doc, "$");
++
++  if (doc.version === 1 && doc.supersedesVersion !== null) {
++    throw new Error("$.supersedesVersion must be null when version is 1");
++  }
++  if (doc.version > 1 && (doc.supersedesVersion === null || doc.supersedesVersion >= doc.version)) {
++    throw new Error("$.supersedesVersion must be an integer < version when version > 1");
++  }
++
++  const expectedHash = computePayloadHash(doc);
++  if (doc.payloadHash !== expectedHash) {
++    throw new Error(`Payload hash mismatch: expected ${expectedHash}, got ${doc.payloadHash}`);
++  }
++
++  if (knowledgeManifest) {
++    const project = (knowledgeManifest.projects || []).find((p) => p.projectId === doc.projectId || p.id === doc.projectId);
++    if (!project) {
++      throw new Error(`Unknown projectId '${doc.projectId}' in knowledge manifest`);
++    }
++    if (knowledgeManifest.revision !== undefined && knowledgeManifest.revision !== doc.knowledgeRevision) {
++      throw new Error(`Stale knowledgeRevision ${doc.knowledgeRevision}; expected ${knowledgeManifest.revision}`);
++    }
++    if (project.source?.commit && project.source.commit !== doc.sourceCommit) {
++      throw new Error(`Stale sourceCommit '${doc.sourceCommit}'; expected '${project.source.commit}'`);
++    }
++    if (Array.isArray(project.moduleRecords)) {
++      const validModuleIds = new Set(project.moduleRecords.map((m) => m.id));
++      for (const m of doc.impactedModules) {
++        if (!validModuleIds.has(m)) {
++          throw new Error(`Unknown impacted module '${m}'`);
++        }
++      }
++    }
++  }
++
++  const impactedSet = new Set(doc.impactedModules);
++  const taskIds = new Set();
++  for (const task of doc.tasks) {
++    if (taskIds.has(task.id)) {
++      throw new Error(`Duplicate task id '${task.id}'`);
++    }
++    taskIds.add(task.id);
++    for (const mod of task.impactedModules) {
++      if (!impactedSet.has(mod)) {
++        throw new Error(`Task '${task.id}' references undeclared impacted module '${mod}'`);
++      }
++    }
++  }
++
++  const remainingDeps = new Map();
++  for (const task of doc.tasks) {
++    for (const dep of task.dependsOn) {
++      if (!taskIds.has(dep)) {
++        throw new Error(`Task '${task.id}' depends on unknown task '${dep}'`);
++      }
++      if (dep === task.id) {
++        throw new Error(`Task '${task.id}' cannot depend on itself`);
++      }
++    }
++    remainingDeps.set(task.id, new Set(task.dependsOn));
++  }
++
++  while (remainingDeps.size > 0) {
++    const ready = [...remainingDeps.entries()].filter(([, deps]) => deps.size === 0).map(([id]) => id);
++    if (ready.length === 0) {
++      throw new Error("Task dependency cycle detected");
++    }
++    for (const id of ready) {
++      remainingDeps.delete(id);
++    }
++    for (const deps of remainingDeps.values()) {
++      for (const id of ready) {
++        deps.delete(id);
++      }
++    }
++  }
++
++  return true;
++}
++
++module.exports = {
++  canonicalizeForHash,
++  computePayloadHash,
++  validateApprovedRequirement
++};
++
++if (require.main === module) {
++  try {
++    const fs = require("node:fs");
++    const path = require("node:path");
++    const fileArg = process.argv[2];
++    if (!fileArg) {
++      throw new Error("Usage: node validate-approved-requirement.cjs <requirement.json> [knowledge.json]");
++    }
++    const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
++    const schema = readJson(path.join(__dirname, "../schemas/approved-requirement.schema.json"));
++    const doc = readJson(fileArg);
++    const knowledge = process.argv[3] ? readJson(process.argv[3]) : null;
++    validateApprovedRequirement(doc, schema, knowledge);
++    console.log(`PASS: approved requirement ${doc.id} v${doc.version} valid (hash ${doc.payloadHash.slice(0, 12)}...)`);
++  } catch (err) {
++    console.error(`FAIL: ${err.message}`);
++    process.exitCode = 1;
++  }
++}
+diff --git a/templates/requirement.approved.example.json b/templates/requirement.approved.example.json
+new file mode 100644
+index 0000000..b26ba8d
+--- /dev/null
++++ b/templates/requirement.approved.example.json
+@@ -0,0 +1,92 @@
++{
++  "schemaVersion": "2.0",
++  "id": "REQ-8f4d2c10-4b21-4e7a-9c31-0f45e1a2b3c4",
++  "version": 1,
++  "status": "approved",
++  "projectId": "entertainment",
++  "title": "Add keyboard shortcut overlay to watch player",
++  "objective": "Provide an accessible keyboard shortcut reference modal inside the watch-player module without altering existing playback state.",
++  "scope": [
++    "Render keyboard shortcut dialog when user presses '?' in watch-player",
++    "Include unit tests for keyboard binding and escape dismissal"
++  ],
++  "outOfScope": [
++    "Global remappable hotkeys persistence",
++    "Mobile touch gesture changes"
++  ],
++  "sourceRepository": "huynhngocsonuit2000github/entertainment",
++  "sourceCommit": "f038b2586aca66d112b553afc0acf744a784544a",
++  "knowledgeRevision": 4,
++  "functionalRequirements": [
++    "Pressing '?' toggles the keyboard shortcuts dialog inside watch-player",
++    "Pressing Escape closes the dialog and restores focus to the player container"
++  ],
++  "technicalRequirements": [
++    "Ignore keyboard shortcut triggers while focus is inside input or textarea elements",
++    "Preserve existing watch-player state and ARIA landmarks"
++  ],
++  "impactedModules": [
++    "watch-player"
++  ],
++  "acceptanceCriteria": [
++    "Shortcut modal opens on '?' key and closes on Escape",
++    "Accessibility focus management passes unit tests"
++  ],
++  "testingRequirements": [
++    "Unit tests covering keyboard listener guard and modal open/close transitions"
++  ],
++  "supersedesVersion": null,
++  "tasks": [
++    {
++      "id": "TASK-001",
++      "title": "Implement keyboard shortcut registry and dialog component",
++      "description": "Add a reusable shortcut catalog and modal UI component inside watch-player.",
++      "technicalInstructions": [
++        "Create shortcut registry mapping keys to human-readable labels",
++        "Render modal overlay with ARIA dialog role and focus trap"
++      ],
++      "impactedModules": [
++        "watch-player"
++      ],
++      "acceptanceCriteria": [
++        "Modal displays accurate shortcut labels",
++        "Dialog exposes accessible title and close button"
++      ],
++      "testingRequirements": [
++        "Component test verifies rendered shortcut rows and ARIA attributes"
++      ],
++      "dependsOn": []
++    },
++    {
++      "id": "TASK-002",
++      "title": "Wire player keyboard handler and focus restoration",
++      "description": "Bind '?' and Escape keys cleanly in watch-player without interfering with text inputs.",
++      "technicalInstructions": [
++        "Attach keydown handler checking activeElement tagName and contentEditable",
++        "Restore focus to previously focused control when modal closes"
++      ],
++      "impactedModules": [
++        "watch-player"
++      ],
++      "acceptanceCriteria": [
++        "Typing '?' in search input does not open modal",
++        "Closing modal returns focus to player trigger"
++      ],
++      "testingRequirements": [
++        "Unit test verifies input suppression and focus restoration"
++      ],
++      "dependsOn": [
++        "TASK-001"
++      ]
++    }
++  ],
++  "payloadHash": "ac06901823234c2ff1c62ce484a27ff19350f70fc1c44d06389b18ecd1df4399",
++  "approval": {
++    "approvedBy": "Huynh Ngoc Son",
++    "approvedAt": "2026-12-10T12:00:00Z",
++    "channel": "chatgpt-solution-architect",
++    "publisherLogin": "huynhngocsonuit2000github",
++    "approvalReference": "chatgpt-thread-2026-12-10-req-8f4d2c10",
++    "rationale": "Approved scoped UI improvement after architecture alignment"
++  }
++}
+diff --git a/tests/contracts-v2.cjs b/tests/contracts-v2.cjs
+new file mode 100644
+index 0000000..27f8314
+--- /dev/null
++++ b/tests/contracts-v2.cjs
+@@ -0,0 +1,37 @@
++const assert = require("node:assert/strict");
++const fs = require("node:fs");
++const path = require("node:path");
++const { computePayloadHash, validateApprovedRequirement } = require("../scripts/validate-approved-requirement.cjs");
++
++const schema = JSON.parse(fs.readFileSync(path.join(__dirname, "../schemas/approved-requirement.schema.json"), "utf8"));
++const example = JSON.parse(fs.readFileSync(path.join(__dirname, "../templates/requirement.approved.example.json"), "utf8"));
++
++assert.equal(validateApprovedRequirement(example, schema), true, "Valid example must pass");
++
++const mutations = [
++  ["tampered title", (d) => { d.title = "Tampered title"; }],
++  ["wrong payloadHash", (d) => { d.payloadHash = "a".repeat(64); }],
++  ["null approval", (d) => { d.approval = null; }],
++  ["draft status", (d) => { d.status = "draft"; }],
++  ["wrong schemaVersion", (d) => { d.schemaVersion = "1.0"; }],
++  ["v1 with supersedesVersion", (d) => { d.supersedesVersion = 1; d.payloadHash = computePayloadHash(d); }],
++  ["v2 without supersedesVersion", (d) => { d.version = 2; d.supersedesVersion = null; d.payloadHash = computePayloadHash(d); }],
++  ["duplicate task id", (d) => { d.tasks[1].id = d.tasks[0].id; d.payloadHash = computePayloadHash(d); }],
++  ["unknown dependency", (d) => { d.tasks[0].dependsOn = ["TASK-999"]; d.payloadHash = computePayloadHash(d); }],
++  ["self dependency", (d) => { d.tasks[0].dependsOn = ["TASK-001"]; d.payloadHash = computePayloadHash(d); }],
++  ["dependency cycle", (d) => { d.tasks[0].dependsOn = ["TASK-002"]; d.payloadHash = computePayloadHash(d); }],
++  ["undeclared module", (d) => { d.tasks[0].impactedModules = ["unknown-mod"]; d.payloadHash = computePayloadHash(d); }],
++  ["empty testingRequirements", (d) => { d.tasks[0].testingRequirements = []; d.payloadHash = computePayloadHash(d); }],
++  ["unexpected extra field", (d) => { d.extraField = true; d.payloadHash = computePayloadHash(d); }]
++];
++
++for (const [name, mutate] of mutations) {
++  const clone = JSON.parse(JSON.stringify(example));
++  mutate(clone);
++  assert.throws(
++    () => validateApprovedRequirement(clone, schema),
++    `Expected failure for mutation: ${name}`
++  );
++}
++
++console.log(`PASS: approved contract V2 valid example + ${mutations.length} rejection cases passed.`);

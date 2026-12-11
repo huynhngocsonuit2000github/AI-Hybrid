@@ -1,0 +1,252 @@
+using System.Security.Claims;
+using System.Text.Json;
+using FactoryCentral.Api.Auth;
+using FactoryCentral.Domain.System;
+using FactoryCentral.Domain.Workers;
+using FactoryCentral.Infrastructure.AiAccounts;
+using FactoryCentral.Infrastructure.ControlCenter;
+using FactoryCentral.Infrastructure.Monitoring;
+using FactoryCentral.Infrastructure.Persistence;
+using FactoryCentral.Infrastructure.Requirements;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.EntityFrameworkCore;
+
+namespace FactoryCentral.Api.Endpoints;
+
+public sealed record LoginInput(string Username, string Password);
+public sealed record SetupAdminInput(string Username, string Password);
+public sealed record UpdateGeneralSettingsInput(bool? DispatchPaused, int? MaxConcurrency);
+
+public static class SessionAndSystemEndpoints
+{
+    public static void MapSessionAndSystemEndpoints(this IEndpointRouteBuilder app)
+    {
+        // Health checks (public)
+        app.MapGet("/health/live", () => Results.Ok(new { status = "live", service = "factory-central", utc = DateTimeOffset.UtcNow }));
+
+        app.MapGet("/health/ready", async (FactoryCentralDbContext db, CancellationToken ct) =>
+        {
+            var canConnect = await db.Database.CanConnectAsync(ct);
+            return canConnect
+                ? Results.Ok(new { status = "ready", database = "connected", utc = DateTimeOffset.UtcNow })
+                : Results.StatusCode(503);
+        });
+
+        app.MapGet("/api/v1/health", async (ControlCenterStore store, CancellationToken ct) =>
+        {
+            var ok = await store.CheckHealthAsync(ct);
+            return Results.Ok(new { ok, status = ok ? "ready" : "degraded" });
+        });
+
+        // Session endpoints
+        app.MapGet("/api/v1/session", async (HttpContext ctx, FactoryCentralDbContext db, CancellationToken ct) =>
+        {
+            var adminConfigured = await db.Admins.AnyAsync(ct);
+            var authenticated = ctx.User.Identity?.IsAuthenticated == true;
+            if (authenticated)
+                CsrfHelper.IssueXsrfCookie(ctx);
+
+            return Results.Ok(new
+            {
+                authenticated,
+                setupRequired = !adminConfigured,
+                username = authenticated ? ctx.User.Identity?.Name : null
+            });
+        });
+
+        app.MapPost("/api/v1/session/setup", async (
+            SetupAdminInput input,
+            HttpContext ctx,
+            FactoryCentralDbContext db,
+            AdminAccountManager mgr,
+            CancellationToken ct) =>
+        {
+            if (await db.Admins.AnyAsync(ct))
+                return Results.Conflict(new { error = "Admin account already exists. Use login." });
+
+            if (string.IsNullOrWhiteSpace(input.Username) || string.IsNullOrWhiteSpace(input.Password) || input.Password.Length < 8)
+                return Results.BadRequest(new { error = "Username and password (>= 8 chars) are required." });
+
+            var admin = new AdminUser { Username = input.Username.Trim() };
+            admin.PasswordHash = mgr.HashPassword(admin, input.Password);
+            db.Admins.Add(admin);
+            db.Activity.Add(new ActivityLog { Kind = "admin_setup", Message = $"Initialized admin '{admin.Username}'." });
+            await db.SaveChangesAsync(ct);
+
+            await SignInAdminAsync(ctx, admin.Username);
+            return Results.Ok(new { authenticated = true, username = admin.Username });
+        });
+
+        app.MapPost("/api/v1/session/login", async (
+            LoginInput input,
+            HttpContext ctx,
+            FactoryCentralDbContext db,
+            AdminAccountManager mgr,
+            CancellationToken ct) =>
+        {
+            var username = (input?.Username ?? string.Empty).Trim();
+            var password = input?.Password ?? string.Empty;
+            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
+                return Results.BadRequest(new { error = "Username and password are required." });
+
+            var admin = await db.Admins.OrderBy(a => a.Id).FirstOrDefaultAsync(a => a.Username == username, ct);
+            if (admin is null || !mgr.VerifyPassword(admin, password))
+                return Results.Unauthorized();
+
+            await SignInAdminAsync(ctx, admin.Username);
+            return Results.Ok(new { authenticated = true, username = admin.Username });
+        });
+
+        app.MapPost("/api/v1/session/logout", async (HttpContext ctx) =>
+        {
+            await ctx.SignOutAsync(AuthSchemes.AdminCookie);
+            ctx.Response.Cookies.Delete("XSRF-TOKEN");
+            return Results.Ok(new { authenticated = false });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        // Metrics
+        app.MapGet("/api/v1/metrics/host", (StatsCollector stats) =>
+        {
+            var sample = stats.GetHostMetrics();
+            return sample is null
+                ? Results.Ok(new { available = false, scope = "unknown", cpuPercent = 0.0, memoryUsedBytes = 0L, memoryTotalBytes = 0L, isStale = true })
+                : Results.Ok(new
+                {
+                    available = true,
+                    sample.Scope,
+                    sample.CpuPercent,
+                    sample.MemoryUsedBytes,
+                    sample.MemoryTotalBytes,
+                    sample.TimestampUtc,
+                    sample.IsStale
+                });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        // V2 Global Overview & System Health
+        app.MapGet("/api/v2/overview", async (
+            FactoryCentralDbContext db,
+            ControlCenterStore store,
+            AiAccountService aiAccounts,
+            RequirementSyncService reqSync,
+            StatsCollector stats,
+            IConfiguration config,
+            CancellationToken ct) =>
+        {
+            var workers = await db.Workers.AsNoTracking().Where(w => !w.IsDeleted).ToListAsync(ct);
+            var pool = store.ListWorkerPoolEntries();
+            var projects = await db.Projects.AsNoTracking().ToListAsync(ct);
+            var executions = await db.TaskExecutions.AsNoTracking().ToListAsync(ct);
+            var accounts = await aiAccounts.ListAccountsAsync(ct);
+            var reqOverview = await reqSync.GetOverviewAsync(testConnections: false, ct);
+            var hostMetrics = stats.GetHostMetrics();
+            var dispatchPaused = store.GetDispatchPaused();
+            var recentLogs = store.ListLogs(25, 0);
+
+            return Results.Ok(new
+            {
+                workers = new
+                {
+                    totalManaged = workers.Count,
+                    running = workers.Count(w => w.RuntimeState == RuntimeState.Running),
+                    stopped = workers.Count(w => w.RuntimeState == RuntimeState.Stopped),
+                    error = workers.Count(w => w.RuntimeState == RuntimeState.Error),
+                    authenticated = workers.Count(w => w.AuthState == AuthState.Authenticated),
+                    inPool = pool.Count,
+                    pausedInPool = pool.Count(p => p.IsPaused || !p.SchedulingEnabled),
+                    draining = pool.Count(p => p.IsDraining)
+                },
+                projects = new
+                {
+                    total = projects.Count,
+                    enabled = projects.Count(p => p.IsExecutionEnabled)
+                },
+                queue = new
+                {
+                    dispatchPaused,
+                    queued = executions.Count(e => e.Status.Equals("Queued", StringComparison.OrdinalIgnoreCase)),
+                    active = executions.Count(e => e.Status is "Preparing" or "Coding" or "Verifying" or "Delivering" or "preparing" or "running" or "agent_coding" or "delivering" or "ai_reviewing"),
+                    completed = executions.Count(e => e.Status is "PR Created" or "PR Updated" or "Reviewed" or "Completed" or "completed" or "succeeded"),
+                    failed = executions.Count(e => e.Status.Equals("Failed", StringComparison.OrdinalIgnoreCase)),
+                    recoveryRequired = executions.Count(e => e.Status is "Recovery Required" or "recovery_required")
+                },
+                aiAccounts = new
+                {
+                    total = accounts.Count,
+                    enabled = accounts.Count(a => a.IsEnabled),
+                    inCooldown = accounts.Count(a => a.CooldownUntilUtc.HasValue && a.CooldownUntilUtc > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                },
+                requirementSync = reqOverview,
+                hostMetrics,
+                systemHealth = new
+                {
+                    database = "connected",
+                    agyEnabled = config.GetValue("Factory:Agents:AgyEnabled", config.GetValue("Runner:Agents:AgyEnabled", false)),
+                    codexEnabled = config.GetValue("Factory:Agents:CodexEnabled", config.GetValue("Runner:Agents:CodexEnabled", false)),
+                    jiraConfigured = reqOverview.JiraConfigured,
+                    runnerApiKeyConfigured = !string.IsNullOrWhiteSpace(config["Factory:ApiKey"] ?? config["Runner:ApiKey"])
+                },
+                recentLogs
+            });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        // Settings & Audit Logs
+        app.MapGet("/api/v2/settings", (ControlCenterStore store, IConfiguration config) =>
+        {
+            var jiraBaseUrl = config["Factory:JiraBaseUrl"] ?? config["Architect:JiraBaseUrl"] ?? "";
+            var jiraEmail = config["Factory:JiraEmail"] ?? config["Architect:JiraEmail"] ?? "";
+            var hasJiraToken = !string.IsNullOrWhiteSpace(config["Factory:JiraApiToken"] ?? config["Architect:JiraApiToken"]);
+            var hasApiKey = !string.IsNullOrWhiteSpace(config["Factory:ApiKey"] ?? config["Runner:ApiKey"]);
+
+            return Results.Ok(new
+            {
+                general = new
+                {
+                    dispatchPaused = store.GetDispatchPaused(),
+                    maxConcurrency = config.GetValue("Factory:MaxConcurrency", config.GetValue("Runner:MaxConcurrency", 2)),
+                    workerImage = config["Manager:WorkerImage"] ?? "local/awm-worker:v1",
+                    agyEnabled = config.GetValue("Factory:Agents:AgyEnabled", config.GetValue("Runner:Agents:AgyEnabled", false)),
+                    codexEnabled = config.GetValue("Factory:Agents:CodexEnabled", config.GetValue("Runner:Agents:CodexEnabled", false))
+                },
+                integrations = new
+                {
+                    jiraBaseUrl,
+                    jiraEmail,
+                    jiraTokenConfigured = hasJiraToken,
+                    runnerApiKeyConfigured = hasApiKey
+                }
+            });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        app.MapPut("/api/v2/settings/general", (UpdateGeneralSettingsInput input, ControlCenterStore store) =>
+        {
+            if (input.DispatchPaused.HasValue)
+            {
+                store.SetDispatchPaused(input.DispatchPaused.Value);
+                store.RecordAuditLog("ui", input.DispatchPaused.Value ? "dispatch_paused" : "dispatch_resumed",
+                    input.DispatchPaused.Value ? "Execution dispatch paused by administrator." : "Execution dispatch resumed by administrator.", true);
+            }
+            return Results.Ok(new { dispatchPaused = store.GetDispatchPaused() });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        app.MapGet("/api/v2/logs", async (int? limit, FactoryCentralDbContext db, ControlCenterStore store, CancellationToken ct) =>
+        {
+            var take = Math.Clamp(limit ?? 100, 1, 500);
+            var activity = await db.Activity.AsNoTracking().OrderByDescending(a => a.TimestampUtc).Take(take).ToListAsync(ct);
+            var intake = store.ListLogs(take, 0);
+            return Results.Ok(new { activity, intake });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+    }
+
+    private static async Task SignInAdminAsync(HttpContext ctx, string username)
+    {
+        var claims = new[]
+        {
+            new Claim(ClaimTypes.Name, username),
+            new Claim(ClaimTypes.Role, "Administrator")
+        };
+        var identity = new ClaimsIdentity(claims, AuthSchemes.AdminCookie);
+        await ctx.SignInAsync(AuthSchemes.AdminCookie, new ClaimsPrincipal(identity),
+            new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7) });
+        CsrfHelper.IssueXsrfCookie(ctx);
+    }
+}

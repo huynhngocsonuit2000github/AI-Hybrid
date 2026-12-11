@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FactoryCentral.Domain/FactoryCentral.Domain.csproj" />
+    <Project Path="src/FactoryCentral.Application/FactoryCentral.Application.csproj" />
+    <Project Path="src/FactoryCentral.Infrastructure/FactoryCentral.Infrastructure.csproj" />
+    <Project Path="src/FactoryCentral.Api/FactoryCentral.Api.csproj" />
+    <Project Path="src/FactoryCentral.Worker/FactoryCentral.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FactoryCentral.UnitTests/FactoryCentral.UnitTests.csproj" />
+    <Project Path="tests/FactoryCentral.IntegrationTests/FactoryCentral.IntegrationTests.csproj" />
+  </Folder>
+</Solution>

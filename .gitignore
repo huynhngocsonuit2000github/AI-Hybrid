@@ -1,0 +1,42 @@
+# Local runtime data, migrated DBs, and DataProtection keys (NEVER commit)
+.local-data/
+data/
+keys/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+
+# Secrets & environment overrides
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+secrets/
+
+# .NET build & IDE artifacts
+bin/
+obj/
+TestResults/
+*.user
+*.suo
+.vs/
+.vscode/
+.idea/
+
+# Node / Angular artifacts
+node_modules/
+src/FactoryCentral.Web/dist/
+src/FactoryCentral.Web/.angular/
+npm-debug.log*
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

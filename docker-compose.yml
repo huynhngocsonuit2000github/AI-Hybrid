@@ -1,0 +1,43 @@
+services:
+  factory-central:
+    build:
+      context: .
+      dockerfile: deploy/docker/api.Dockerfile
+    container_name: factory-central-api
+    restart: unless-stopped
+    ports:
+      - "${FC_BIND_HOST:-127.0.0.1}:${FC_PORT:-5090}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Production}"
+      Factory__DataDir: "/data"
+      Factory__DbPath: "/data/factory-central.db"
+      Factory__KeysDir: "/data/keys"
+      Factory__ApiKey: "${FC_API_KEY:-}"
+      Factory__WorkerEncryptionKey: "${FC_WORKER_ENCRYPTION_KEY:-}"
+      Factory__CredentialEncryptionKey: "${FC_CREDENTIAL_ENCRYPTION_KEY:-}"
+      Factory__MaxConcurrency: "${FC_MAX_CONCURRENCY:-2}"
+      Factory__Agents__AgyEnabled: "${FC_AGY_ENABLED:-false}"
+      Factory__Agents__CodexEnabled: "${FC_CODEX_ENABLED:-true}"
+      Factory__JiraBaseUrl: "${FC_JIRA_BASE_URL:-}"
+      Factory__JiraCloudId: "${FC_JIRA_CLOUD_ID:-}"
+      Factory__JiraEmail: "${FC_JIRA_EMAIL:-}"
+      Factory__JiraApiToken: "${FC_JIRA_API_TOKEN:-}"
+      Manager__WorkerImage: "${FC_WORKER_IMAGE:-local/awm-worker:v1}"
+      Manager__DockerNetwork: "${FC_WORKER_NETWORK:-ai-workers}"
+      Manager__AuthorizedProviders__AgyHeadless: "${FC_AGY_ENABLED:-false}"
+      Manager__AuthorizedProviders__CodexExec: "${FC_CODEX_ENABLED:-true}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - factory_central_data:/data
+    networks:
+      - default
+      - ai-workers
+
+volumes:
+  factory_central_data:
+    name: factory_central_data
+
+networks:
+  ai-workers:
+    name: ai-workers
+    external: true

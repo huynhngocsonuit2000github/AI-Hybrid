@@ -1,0 +1,119 @@
+{
+  "DryRun": false,
+  "Success": true,
+  "BackupPath": "D:\\AI-Hybrid\\.local-data\\factory-central.db.bak-20261210140007",
+  "DataProtectionKeysPresent": true,
+  "Tables": [
+    {
+      "TableName": "manager.WorkerTemplates",
+      "SourceCount": 14,
+      "InsertedCount": 12,
+      "SkippedExistingCount": 2
+    },
+    {
+      "TableName": "manager.Workers",
+      "SourceCount": 3,
+      "InsertedCount": 3,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "manager.Admins",
+      "SourceCount": 1,
+      "InsertedCount": 1,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.credentials",
+      "SourceCount": 1,
+      "InsertedCount": 1,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.repositories-\u003EProjects",
+      "SourceCount": 1,
+      "InsertedCount": 1,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.workers-\u003EWorkerPool",
+      "SourceCount": 3,
+      "InsertedCount": 3,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.tasks-\u003EJiraTasks",
+      "SourceCount": 28,
+      "InsertedCount": 28,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.task_executions",
+      "SourceCount": 162,
+      "InsertedCount": 162,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.task_deliveries",
+      "SourceCount": 25,
+      "InsertedCount": 25,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.pr_reviews",
+      "SourceCount": 69,
+      "InsertedCount": 69,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.pr_conflicts",
+      "SourceCount": 16,
+      "InsertedCount": 16,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.agent_runs",
+      "SourceCount": 157,
+      "InsertedCount": 157,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.task_dependencies",
+      "SourceCount": 0,
+      "InsertedCount": 0,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.jira_dependency_states",
+      "SourceCount": 0,
+      "InsertedCount": 0,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.execution_change_summaries",
+      "SourceCount": 0,
+      "InsertedCount": 0,
+      "SkippedExistingCount": 0
+    },
+    {
+      "TableName": "runner.intake_logs",
+      "SourceCount": 500,
+      "InsertedCount": 500,
+      "SkippedExistingCount": 0
+    }
+  ],
+  "ActiveExecutionsMovedToRecoveryRequired": 0,
+  "IdMappings": {
+    "worker:2d2a4b5f-ff90-4993-b5f8-85de8238a894": "2d2a4b5f-ff90-4993-b5f8-85de8238a894",
+    "worker:5b91f5b9-9549-4045-8f64-edf9336075ed": "5b91f5b9-9549-4045-8f64-edf9336075ed",
+    "worker:d8c11cf4-1c51-4e75-a2f7-a13a71b33ef7": "d8c11cf4-1c51-4e75-a2f7-a13a71b33ef7",
+    "credential:58029663-917b-4b23-8652-32f67181ad38": "58029663-917b-4b23-8652-32f67181ad38",
+    "project:c06cf77d-bc20-4c29-b975-7d6624442334": "c06cf77d-bc20-4c29-b975-7d6624442334",
+    "pool_worker:2d2a4b5f-ff90-4993-b5f8-85de8238a894": "2d2a4b5f-ff90-4993-b5f8-85de8238a894",
+    "pool_worker:5b91f5b9-9549-4045-8f64-edf9336075ed": "5b91f5b9-9549-4045-8f64-edf9336075ed",
+    "pool_worker:d8c11cf4-1c51-4e75-a2f7-a13a71b33ef7": "d8c11cf4-1c51-4e75-a2f7-a13a71b33ef7"
+  },
+  "Warnings": [],
+  "Errors": [],
+  "RollbackInstructions": "1. Stop Factory Central. 2. Restore target DB from backup: Copy-Item -Force \u0027D:\\AI-Hybrid\\.local-data\\factory-central.db.bak-20261210140007\u0027 \u0027\u003Ctarget-db-path\u003E\u0027. 3. Re-enable original V1 Runner/Manager containers (which remained unmodified).",
+  "CompletedAtUtc": 1796911209668
+}

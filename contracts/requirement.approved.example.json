@@ -1,0 +1,92 @@
+{
+  "schemaVersion": "2.0",
+  "id": "REQ-8f4d2c10-4b21-4e7a-9c31-0f45e1a2b3c4",
+  "version": 1,
+  "status": "approved",
+  "projectId": "entertainment",
+  "title": "Add keyboard shortcut overlay to watch player",
+  "objective": "Provide an accessible keyboard shortcut reference modal inside the watch-player module without altering existing playback state.",
+  "scope": [
+    "Render keyboard shortcut dialog when user presses '?' in watch-player",
+    "Include unit tests for keyboard binding and escape dismissal"
+  ],
+  "outOfScope": [
+    "Global remappable hotkeys persistence",
+    "Mobile touch gesture changes"
+  ],
+  "sourceRepository": "huynhngocsonuit2000github/entertainment",
+  "sourceCommit": "f038b2586aca66d112b553afc0acf744a784544a",
+  "knowledgeRevision": 4,
+  "functionalRequirements": [
+    "Pressing '?' toggles the keyboard shortcuts dialog inside watch-player",
+    "Pressing Escape closes the dialog and restores focus to the player container"
+  ],
+  "technicalRequirements": [
+    "Ignore keyboard shortcut triggers while focus is inside input or textarea elements",
+    "Preserve existing watch-player state and ARIA landmarks"
+  ],
+  "impactedModules": [
+    "watch-player"
+  ],
+  "acceptanceCriteria": [
+    "Shortcut modal opens on '?' key and closes on Escape",
+    "Accessibility focus management passes unit tests"
+  ],
+  "testingRequirements": [
+    "Unit tests covering keyboard listener guard and modal open/close transitions"
+  ],
+  "supersedesVersion": null,
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "title": "Implement keyboard shortcut registry and dialog component",
+      "description": "Add a reusable shortcut catalog and modal UI component inside watch-player.",
+      "technicalInstructions": [
+        "Create shortcut registry mapping keys to human-readable labels",
+        "Render modal overlay with ARIA dialog role and focus trap"
+      ],
+      "impactedModules": [
+        "watch-player"
+      ],
+      "acceptanceCriteria": [
+        "Modal displays accurate shortcut labels",
+        "Dialog exposes accessible title and close button"
+      ],
+      "testingRequirements": [
+        "Component test verifies rendered shortcut rows and ARIA attributes"
+      ],
+      "dependsOn": []
+    },
+    {
+      "id": "TASK-002",
+      "title": "Wire player keyboard handler and focus restoration",
+      "description": "Bind '?' and Escape keys cleanly in watch-player without interfering with text inputs.",
+      "technicalInstructions": [
+        "Attach keydown handler checking activeElement tagName and contentEditable",
+        "Restore focus to previously focused control when modal closes"
+      ],
+      "impactedModules": [
+        "watch-player"
+      ],
+      "acceptanceCriteria": [
+        "Typing '?' in search input does not open modal",
+        "Closing modal returns focus to player trigger"
+      ],
+      "testingRequirements": [
+        "Unit test verifies input suppression and focus restoration"
+      ],
+      "dependsOn": [
+        "TASK-001"
+      ]
+    }
+  ],
+  "payloadHash": "ac06901823234c2ff1c62ce484a27ff19350f70fc1c44d06389b18ecd1df4399",
+  "approval": {
+    "approvedBy": "Huynh Ngoc Son",
+    "approvedAt": "2026-12-10T12:00:00Z",
+    "channel": "chatgpt-solution-architect",
+    "publisherLogin": "huynhngocsonuit2000github",
+    "approvalReference": "chatgpt-thread-2026-12-10-req-8f4d2c10",
+    "rationale": "Approved scoped UI improvement after architecture alignment"
+  }
+}
