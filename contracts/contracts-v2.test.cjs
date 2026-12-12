@@ -6,7 +6,14 @@ const { computePayloadHash, validateApprovedRequirement } = require("./validate-
 const schema = JSON.parse(fs.readFileSync(path.join(__dirname, "approved-requirement.schema.json"), "utf8"));
 const example = JSON.parse(fs.readFileSync(path.join(__dirname, "requirement.approved.example.json"), "utf8"));
 
-assert.equal(validateApprovedRequirement(example, schema), true, "Valid example must pass");
+assert.equal(validateApprovedRequirement(example, schema), true, "Official example must pass");
+assert.equal(example.payloadHash, "b3f6d4ebf04c8a4f2141b7e62a538ceec89525880f70d0097a11546f187ec719");
+
+function reapprove(d) {
+  d.payloadHash = computePayloadHash(d);
+  d.approval.approvedPayloadHash = d.payloadHash;
+  d.approval.statement = `APPROVE ${d.id} v${d.version} sha256:${d.payloadHash}`;
+}
 
 const mutations = [
   ["tampered title", (d) => { d.title = "Tampered title"; }],
@@ -14,15 +21,15 @@ const mutations = [
   ["null approval", (d) => { d.approval = null; }],
   ["draft status", (d) => { d.status = "draft"; }],
   ["wrong schemaVersion", (d) => { d.schemaVersion = "1.0"; }],
-  ["v1 with supersedesVersion", (d) => { d.supersedesVersion = 1; d.payloadHash = computePayloadHash(d); }],
-  ["v2 without supersedesVersion", (d) => { d.version = 2; d.supersedesVersion = null; d.payloadHash = computePayloadHash(d); }],
-  ["duplicate task id", (d) => { d.tasks[1].id = d.tasks[0].id; d.payloadHash = computePayloadHash(d); }],
-  ["unknown dependency", (d) => { d.tasks[0].dependsOn = ["TASK-999"]; d.payloadHash = computePayloadHash(d); }],
-  ["self dependency", (d) => { d.tasks[0].dependsOn = ["TASK-001"]; d.payloadHash = computePayloadHash(d); }],
-  ["dependency cycle", (d) => { d.tasks[0].dependsOn = ["TASK-002"]; d.payloadHash = computePayloadHash(d); }],
-  ["undeclared module", (d) => { d.tasks[0].impactedModules = ["unknown-mod"]; d.payloadHash = computePayloadHash(d); }],
-  ["empty testingRequirements", (d) => { d.tasks[0].testingRequirements = []; d.payloadHash = computePayloadHash(d); }],
-  ["unexpected extra field", (d) => { d.extraField = true; d.payloadHash = computePayloadHash(d); }]
+  ["v1 with supersedes", (d) => { d.supersedes = 1; reapprove(d); }],
+  ["v2 without supersedes", (d) => { d.version = 2; d.supersedes = null; reapprove(d); }],
+  ["duplicate task id", (d) => { d.tasks[1].id = d.tasks[0].id; reapprove(d); }],
+  ["unknown dependency", (d) => { d.tasks[0].dependsOn = ["TASK-999"]; reapprove(d); }],
+  ["self dependency", (d) => { d.tasks[0].dependsOn = ["TASK-001"]; reapprove(d); }],
+  ["dependency cycle", (d) => { d.tasks[0].dependsOn = ["TASK-002"]; reapprove(d); }],
+  ["undeclared module", (d) => { d.tasks[0].moduleIds = ["unknown-mod"]; reapprove(d); }],
+  ["empty tests", (d) => { d.tasks[0].tests = []; reapprove(d); }],
+  ["unexpected extra field", (d) => { d.extraField = true; reapprove(d); }]
 ];
 
 for (const [name, mutate] of mutations) {

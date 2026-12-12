@@ -14,12 +14,12 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 class="text-lg font-semibold">Worker Pool</h1>
-          <p class="text-xs text-zinc-500">Infrastructure scheduling pool. Filter or assign workers by project, adjust priority, pause or drain safely.</p>
+          <h1 class="text-xl font-semibold">Worker Pool</h1>
+          <p class="text-sm text-zinc-500">Infrastructure scheduling pool. Filter or assign workers by project, adjust priority, pause or drain safely.</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <select [ngModel]="selectedProjectId()" (ngModelChange)="selectProject($event)"
-                  class="px-2.5 py-1.5 text-xs rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                  class="px-3 py-2 text-xs rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
             <option value="">All Projects</option>
             @for (pr of projects(); track pr.project.id) {
               <option [value]="pr.project.id">{{ pr.project.name }} ({{ pr.project.projectKey }})</option>
@@ -27,15 +27,15 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
           </select>
           @if (selectedProjectId()) {
             <a [routerLink]="['/control-center/projects', selectedProjectId()]" [queryParams]="{ tab: 'pool' }"
-               class="px-2.5 py-1.5 text-xs rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800">Open Project →</a>
+               class="px-3 py-2 text-xs rounded-md border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-800">Open Project →</a>
           }
           @if (unregistered().length > 0) {
-            <select [(ngModel)]="registerWorkerId" class="px-2.5 py-1.5 text-xs rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+            <select [(ngModel)]="registerWorkerId" class="px-3 py-2 text-xs rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
               @for (mw of unregistered(); track mw.id) {
                 <option [value]="mw.id">{{ mw.displayName }}</option>
               }
             </select>
-            <button type="button" (click)="registerSelected()" class="px-3 py-1.5 text-xs rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+            <button type="button" (click)="registerSelected()" class="px-3.5 py-2 text-xs font-medium rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
               + Register Managed Worker
             </button>
           }
@@ -43,57 +43,64 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
       </div>
 
       @if (msg()) {
-        <div class="px-3 py-2 rounded text-xs border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">{{ msg() }}</div>
+        <div class="px-4 py-2.5 rounded-lg text-sm border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">{{ msg() }}</div>
       }
 
       <div class="border border-zinc-200 dark:border-zinc-800 rounded-lg overflow-hidden bg-white dark:bg-zinc-900/60">
-        <table class="w-full text-left border-collapse text-xs">
-          <thead class="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 uppercase text-[11px]">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead class="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 uppercase text-xs">
             <tr>
-              <th class="px-4 py-2.5 font-medium">Worker / Priority</th>
-              <th class="px-4 py-2.5 font-medium">SSH & Provider</th>
-              <th class="px-4 py-2.5 font-medium">Projects</th>
-              <th class="px-4 py-2.5 font-medium">Scheduling State</th>
-              <th class="px-4 py-2.5 font-medium">Current Execution</th>
-              <th class="px-4 py-2.5 font-medium text-right">Actions</th>
+              <th class="px-4 py-3 font-medium">Worker / Priority</th>
+              <th class="px-4 py-3 font-medium">SSH & AI Auth</th>
+              <th class="px-4 py-3 font-medium">Projects</th>
+              <th class="px-4 py-3 font-medium">Dispatch Readiness</th>
+              <th class="px-4 py-3 font-medium">Current Execution</th>
+              <th class="px-4 py-3 font-medium text-right">Actions</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-200 dark:divide-zinc-800">
             @for (p of filteredPool(); track p.worker.workerId) {
               <tr>
-                <td class="px-4 py-2.5">
+                <td class="px-4 py-3">
                   <a [routerLink]="['/workers/instances', p.worker.workerId]" class="font-medium hover:underline">{{ p.worker.displayName }}</a>
-                  <div class="text-[11px] font-mono text-zinc-500">priority={{ p.worker.priority }} · {{ p.worker.isManagedWorker ? 'managed' : 'external' }}</div>
+                  <div class="text-xs font-mono text-zinc-500 mt-0.5">priority={{ p.worker.priority }} · {{ p.worker.isManagedWorker ? 'managed' : 'external' }}</div>
                 </td>
-                <td class="px-4 py-2.5 font-mono text-[11px]">
-                  <div>{{ p.worker.host }}:{{ p.worker.port }}</div>
-                  <div class="text-zinc-400">{{ p.aiSelection?.provider || 'unassigned' }} · {{ p.worker.sshStatus }}</div>
+                <td class="px-4 py-3 font-mono text-xs space-y-1">
+                  <div>{{ p.worker.host }}:{{ p.worker.port }} · ssh:{{ p.worker.sshStatus }}</div>
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-zinc-400">{{ p.aiSelection?.provider || 'unassigned' }}</span>
+                    <fc-status-badge [status]="p.authState || 'Unknown'" [label]="'Auth: ' + (p.authState || 'Unknown')"></fc-status-badge>
+                  </div>
                 </td>
-                <td class="px-4 py-2.5 font-mono text-[11px]">
+                <td class="px-4 py-3 font-mono text-xs">
                   {{ projectLabel(p.projectIds) }}
                 </td>
-                <td class="px-4 py-2.5">
+                <td class="px-4 py-3">
                   @if (!p.worker.schedulingEnabled) {
                     <fc-status-badge status="Stopped" label="Disabled"></fc-status-badge>
                   } @else if (p.worker.isDraining) {
                     <fc-status-badge status="Draining"></fc-status-badge>
                   } @else if (p.worker.isPaused) {
                     <fc-status-badge status="Paused"></fc-status-badge>
+                  } @else if (p.runtimeState && p.runtimeState !== 'Running' && p.runtimeState !== 'External') {
+                    <fc-status-badge [status]="p.runtimeState" [label]="'Runtime ' + p.runtimeState"></fc-status-badge>
+                  } @else if (!p.dispatchReady) {
+                    <fc-status-badge status="Warning" [label]="'Not Ready (' + (p.authState || 'Auth Unknown') + ')'"></fc-status-badge>
                   } @else {
-                    <fc-status-badge status="Ready" label="Eligible"></fc-status-badge>
+                    <fc-status-badge status="Ready" label="Dispatch Ready"></fc-status-badge>
                   }
                 </td>
-                <td class="px-4 py-2.5 font-mono text-[11px]">
+                <td class="px-4 py-3 font-mono text-xs">
                   {{ p.activeExecution ? (p.activeExecution.issueKey + ' (' + p.activeExecution.status + ')') : 'Idle' }}
                 </td>
-                <td class="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
-                  <button type="button" (click)="openEdit(p)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700">Configure</button>
-                  <button type="button" (click)="toggleDrain(p)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700">{{ p.worker.isDraining ? 'Undrain' : 'Drain' }}</button>
-                  <button type="button" (click)="remove(p)" class="px-2 py-1 rounded border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400">Remove</button>
+                <td class="px-4 py-3 text-right space-x-1 whitespace-nowrap">
+                  <button type="button" (click)="openEdit(p)" class="px-2.5 py-1 text-xs rounded border border-zinc-200 dark:border-zinc-700">Configure</button>
+                  <button type="button" (click)="toggleDrain(p)" class="px-2.5 py-1 text-xs rounded border border-zinc-200 dark:border-zinc-700">{{ p.worker.isDraining ? 'Undrain' : 'Drain' }}</button>
+                  <button type="button" (click)="remove(p)" class="px-2.5 py-1 text-xs rounded border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400">Remove</button>
                 </td>
               </tr>
             } @empty {
-              <tr><td colspan="6" class="px-4 py-6 text-center text-zinc-500">No workers match this project filter.</td></tr>
+              <tr><td colspan="6" class="px-4 py-8 text-center text-zinc-500">No workers match this project filter.</td></tr>
             }
           </tbody>
         </table>
@@ -101,23 +108,23 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
 
       <fc-detail-drawer [open]="!!editing()" [title]="editing()?.worker?.displayName || ''" subtitle="Pool Configuration & Project Scope" (close)="editing.set(null)">
         @if (editing(); as item) {
-          <form (ngSubmit)="saveConfig()" class="space-y-3 text-xs">
+          <form (ngSubmit)="saveConfig()" class="space-y-3 text-sm">
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block font-medium mb-1">Priority (lower runs first)</label>
-                <input name="pri" type="number" [(ngModel)]="cfg.priority" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+                <label class="block text-xs font-medium mb-1">Priority (lower runs first)</label>
+                <input name="pri" type="number" [(ngModel)]="cfg.priority" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
               </div>
-              <div class="flex items-end pb-1">
-                <label class="flex items-center gap-2"><input type="checkbox" name="se" [(ngModel)]="cfg.schedulingEnabled" /> Scheduling Enabled</label>
+              <div class="flex items-end pb-2">
+                <label class="flex items-center gap-2 text-xs"><input type="checkbox" name="se" [(ngModel)]="cfg.schedulingEnabled" /> Scheduling Enabled</label>
               </div>
             </div>
             <div>
-              <label class="block font-medium mb-1">Supported Models (comma-separated, empty = all)</label>
-              <input name="mods" [(ngModel)]="cfg.modelsCsv" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono" />
+              <label class="block text-xs font-medium mb-1">Supported Models (comma-separated, empty = all)</label>
+              <input name="mods" [(ngModel)]="cfg.modelsCsv" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-xs" />
             </div>
             <div>
-              <label class="block font-medium mb-1">Assigned Projects (none checked = serves all enabled projects)</label>
-              <div class="space-y-1 max-h-44 overflow-y-auto p-2 rounded border border-zinc-200 dark:border-zinc-800">
+              <label class="block text-xs font-medium mb-1">Assigned Projects (none checked = serves all enabled projects)</label>
+              <div class="space-y-1 max-h-44 overflow-y-auto p-2.5 rounded border border-zinc-200 dark:border-zinc-800 text-xs">
                 @for (pr of projects(); track pr.project.id) {
                   <label class="flex items-center gap-2">
                     <input type="checkbox" [checked]="cfg.projectIds.has(pr.project.id)" (change)="toggleProject(pr.project.id)" />
@@ -127,8 +134,8 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
               </div>
             </div>
             <div class="pt-3 flex justify-end gap-2">
-              <button type="button" (click)="editing.set(null)" class="px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700">Cancel</button>
-              <button type="submit" class="px-3 py-1.5 rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">Apply</button>
+              <button type="button" (click)="editing.set(null)" class="px-3.5 py-2 text-xs rounded border border-zinc-300 dark:border-zinc-700">Cancel</button>
+              <button type="submit" class="px-3.5 py-2 text-xs font-medium rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">Apply</button>
             </div>
           </form>
         }

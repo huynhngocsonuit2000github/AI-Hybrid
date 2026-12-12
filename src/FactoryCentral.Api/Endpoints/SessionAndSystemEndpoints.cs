@@ -5,6 +5,7 @@ using FactoryCentral.Domain.System;
 using FactoryCentral.Domain.Workers;
 using FactoryCentral.Infrastructure.AiAccounts;
 using FactoryCentral.Infrastructure.ControlCenter;
+using FactoryCentral.Infrastructure.Jira;
 using FactoryCentral.Infrastructure.Monitoring;
 using FactoryCentral.Infrastructure.Persistence;
 using FactoryCentral.Infrastructure.Requirements;
@@ -16,6 +17,7 @@ namespace FactoryCentral.Api.Endpoints;
 public sealed record LoginInput(string Username, string Password);
 public sealed record SetupAdminInput(string Username, string Password);
 public sealed record UpdateGeneralSettingsInput(bool? DispatchPaused, int? MaxConcurrency);
+public sealed record SaveJiraIntegrationInput(string BaseUrl, string? CloudId, string Email, string? ApiToken);
 
 public static class SessionAndSystemEndpoints
 {
@@ -151,6 +153,7 @@ public static class SessionAndSystemEndpoints
                     stopped = workers.Count(w => w.RuntimeState == RuntimeState.Stopped),
                     error = workers.Count(w => w.RuntimeState == RuntimeState.Error),
                     authenticated = workers.Count(w => w.AuthState == AuthState.Authenticated),
+                    authUnknown = workers.Count(w => w.AuthState != AuthState.Authenticated),
                     inPool = pool.Count,
                     pausedInPool = pool.Count(p => p.IsPaused || !p.SchedulingEnabled),
                     draining = pool.Count(p => p.IsDraining)
@@ -173,7 +176,10 @@ public static class SessionAndSystemEndpoints
                 {
                     total = accounts.Count,
                     enabled = accounts.Count(a => a.IsEnabled),
-                    inCooldown = accounts.Count(a => a.CooldownUntilUtc.HasValue && a.CooldownUntilUtc > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                    authenticated = accounts.Count(a => a.AuthStatus == "Authenticated"),
+                    inCooldown = accounts.Count(a => a.CooldownUntilUtc.HasValue && a.CooldownUntilUtc > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    healthy = accounts.Count(a => a.IsEnabled) > 0 &&
+                              accounts.Count(a => a.CooldownUntilUtc.HasValue && a.CooldownUntilUtc > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) == 0
                 },
                 requirementSync = reqOverview,
                 hostMetrics,
@@ -190,11 +196,9 @@ public static class SessionAndSystemEndpoints
         }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
 
         // Settings & Audit Logs
-        app.MapGet("/api/v2/settings", (ControlCenterStore store, IConfiguration config) =>
+        app.MapGet("/api/v2/settings", (ControlCenterStore store, JiraRestClient jira, IConfiguration config) =>
         {
-            var jiraBaseUrl = config["Factory:JiraBaseUrl"] ?? config["Architect:JiraBaseUrl"] ?? "";
-            var jiraEmail = config["Factory:JiraEmail"] ?? config["Architect:JiraEmail"] ?? "";
-            var hasJiraToken = !string.IsNullOrWhiteSpace(config["Factory:JiraApiToken"] ?? config["Architect:JiraApiToken"]);
+            var jiraOpts = jira.ResolveOptions();
             var hasApiKey = !string.IsNullOrWhiteSpace(config["Factory:ApiKey"] ?? config["Runner:ApiKey"]);
 
             return Results.Ok(new
@@ -209,12 +213,59 @@ public static class SessionAndSystemEndpoints
                 },
                 integrations = new
                 {
-                    jiraBaseUrl,
-                    jiraEmail,
-                    jiraTokenConfigured = hasJiraToken,
+                    jiraBaseUrl = jiraOpts.BaseUrl,
+                    jiraCloudId = jiraOpts.CloudId ?? "",
+                    jiraEmail = jiraOpts.Email,
+                    jiraTokenConfigured = !string.IsNullOrWhiteSpace(jiraOpts.ApiToken),
+                    jiraConfigured = JiraRestClient.IsConfigured(jiraOpts),
                     runnerApiKeyConfigured = hasApiKey
                 }
             });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        app.MapPut("/api/v2/settings/integrations/jira", async (
+            SaveJiraIntegrationInput input,
+            JiraRestClient jira,
+            ControlCenterStore store,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(input.BaseUrl) || string.IsNullOrWhiteSpace(input.Email))
+                return Results.BadRequest(new { error = "Jira Base URL and Service Email are required." });
+            if (!Uri.TryCreate(input.BaseUrl.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http"))
+                return Results.BadRequest(new { error = "Jira Base URL must be a valid HTTP/HTTPS URL." });
+
+            await jira.SaveConnectionSettingsAsync(input.BaseUrl, input.CloudId, input.Email, input.ApiToken, ct);
+            store.RecordAuditLog("ui", "jira_integration_saved", $"Updated Jira connection settings for {input.BaseUrl.Trim()} ({input.Email.Trim()}).", true);
+            var resolved = jira.ResolveOptions();
+            return Results.Ok(new
+            {
+                jiraBaseUrl = resolved.BaseUrl,
+                jiraCloudId = resolved.CloudId ?? "",
+                jiraEmail = resolved.Email,
+                jiraTokenConfigured = !string.IsNullOrWhiteSpace(resolved.ApiToken),
+                jiraConfigured = JiraRestClient.IsConfigured(resolved)
+            });
+        }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
+
+        app.MapPost("/api/v2/settings/integrations/jira/test", async (
+            SaveJiraIntegrationInput? input,
+            JiraRestClient jira,
+            CancellationToken ct) =>
+        {
+            JiraConnectionOptions? overrideOpts = null;
+            if (input is not null && !string.IsNullOrWhiteSpace(input.BaseUrl))
+            {
+                var current = jira.ResolveOptions();
+                overrideOpts = new JiraConnectionOptions
+                {
+                    BaseUrl = input.BaseUrl,
+                    CloudId = input.CloudId,
+                    Email = input.Email,
+                    ApiToken = string.IsNullOrWhiteSpace(input.ApiToken) ? current.ApiToken : input.ApiToken
+                };
+            }
+            var (connected, displayName, error) = await jira.TestConnectionAsync(overrideOpts, ct);
+            return Results.Ok(new { connected, displayName, error });
         }).RequireAuthorization(AuthSchemes.AdminOnlyPolicy);
 
         app.MapPut("/api/v2/settings/general", (UpdateGeneralSettingsInput input, ControlCenterStore store) =>

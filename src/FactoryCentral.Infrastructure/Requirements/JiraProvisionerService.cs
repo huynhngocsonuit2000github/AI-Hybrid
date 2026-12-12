@@ -8,6 +8,25 @@ using Microsoft.EntityFrameworkCore;
 
 namespace FactoryCentral.Infrastructure.Requirements;
 
+public sealed record PlannedJiraTicketSpec(
+    string TaskId,
+    string Kind,
+    string IssueType,
+    string InitialStatus,
+    string Summary,
+    string Description,
+    string[] TechnicalRequirements,
+    string[] AcceptanceCriteria,
+    string[] Tests,
+    string[] Dependencies,
+    string DependencyLinkType,
+    string CorrelationToken,
+    string[] Labels,
+    string[] Components,
+    string? ParentTaskId,
+    bool IsEpic,
+    string[]? BlocksTasks = null);
+
 public sealed record ProvisioningResult(
     bool Success,
     RequirementProcessingState FinalState,
@@ -15,7 +34,9 @@ public sealed record ProvisioningResult(
     int TicketsReconciled,
     int DependenciesLinked,
     string Message,
-    bool RetryEligible = false);
+    bool RetryEligible = false,
+    int AlreadyProvisionedTickets = 0,
+    int LinksRepaired = 0);
 
 public sealed class JiraProvisionerService
 {
@@ -80,22 +101,23 @@ public sealed class JiraProvisionerService
 
         int createdCount = 0;
         int reconciledCount = 0;
-        var baseLabels = ParseLabels(mapping.LabelsJson, mapping.ReadyForAiLabel);
-        var components = ParseStringArray(mapping.ComponentsJson);
+        int alreadyProvisionedCount = 0;
+        var plannedTickets = BuildPlannedTickets(requirement, parsed, mapping);
         string? epicKey = null;
 
-        if (mapping.CreateParentEpic)
+        var epicSpec = plannedTickets.FirstOrDefault(t => t.IsEpic);
+        if (epicSpec is not null)
         {
             var epicOutcome = await EnsureJiraTicketAsync(
                 requirement,
                 mapping,
-                taskId: "__EPIC__",
-                issueType: mapping.EpicIssueType,
-                summary: $"[{parsed.RequirementId}] {parsed.Title}",
-                description: BuildEpicDescription(requirement, parsed),
+                taskId: epicSpec.TaskId,
+                issueType: epicSpec.IssueType,
+                summary: epicSpec.Summary,
+                description: epicSpec.Description,
                 parentIssueKey: null,
-                baseLabels: baseLabels,
-                components: components,
+                baseLabels: epicSpec.Labels,
+                components: epicSpec.Components,
                 opts: opts,
                 ct: ct);
 
@@ -104,23 +126,24 @@ public sealed class JiraProvisionerService
 
             epicKey = epicOutcome.Ticket!.JiraIssueKey;
             if (epicOutcome.Created) createdCount++;
-            if (epicOutcome.Reconciled) reconciledCount++;
+            else if (epicOutcome.Reconciled) reconciledCount++;
+            else alreadyProvisionedCount++;
         }
 
         var taskTicketMap = new Dictionary<string, RequirementJiraTicket>(StringComparer.Ordinal);
-        foreach (var task in parsed.Tasks)
+        foreach (var taskSpec in plannedTickets.Where(t => !t.IsEpic))
         {
             ct.ThrowIfCancellationRequested();
             var taskOutcome = await EnsureJiraTicketAsync(
                 requirement,
                 mapping,
-                taskId: task.Id,
-                issueType: mapping.TaskIssueType,
-                summary: $"[{task.Id}] {task.Title}",
-                description: BuildTaskDescription(requirement, parsed, task),
-                parentIssueKey: epicKey,
-                baseLabels: baseLabels,
-                components: components,
+                taskId: taskSpec.TaskId,
+                issueType: taskSpec.IssueType,
+                summary: taskSpec.Summary,
+                description: taskSpec.Description,
+                parentIssueKey: taskSpec.ParentTaskId is not null ? epicKey : null,
+                baseLabels: taskSpec.Labels,
+                components: taskSpec.Components,
                 opts: opts,
                 ct: ct);
 
@@ -132,15 +155,20 @@ public sealed class JiraProvisionerService
                     reconciledCount,
                     0,
                     taskOutcome.FailureResult.Message,
-                    taskOutcome.FailureResult.RetryEligible);
+                    taskOutcome.FailureResult.RetryEligible,
+                    alreadyProvisionedCount);
 
-            taskTicketMap[task.Id] = taskOutcome.Ticket!;
+            taskTicketMap[taskSpec.TaskId] = taskOutcome.Ticket!;
             if (taskOutcome.Created) createdCount++;
-            if (taskOutcome.Reconciled) reconciledCount++;
+            else if (taskOutcome.Reconciled) reconciledCount++;
+            else alreadyProvisionedCount++;
         }
 
         await SetStateAsync(requirement.Id, RequirementProcessingState.LinkingDependencies, null, ct);
         int linkedCount = 0;
+        int linksRepairedCount = 0;
+        var blockerLinksCache = new Dictionary<string, List<JiraIssueLinkRecord>>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var task in parsed.Tasks)
         {
             if (task.DependsOn.Length == 0) continue;
@@ -149,34 +177,97 @@ public sealed class JiraProvisionerService
             {
                 var blockerTicket = taskTicketMap[depTaskId];
                 var linkKey = $"{blockerTicket.JiraIssueKey}->{blockedTicket.JiraIssueKey}:{mapping.DependencyLinkType}";
-                var alreadyLinked = await db.RequirementSyncEvents.AsNoTracking()
-                    .AnyAsync(e =>
-                        e.RequirementId == requirement.RequirementId &&
-                        e.RequirementVersion == requirement.Version &&
-                        e.EventType == "dependency_linked" &&
-                        e.State == "Succeeded" &&
-                        e.ReceiptJson == linkKey, ct);
-                if (alreadyLinked) continue;
 
-                var (ok, err) = await _jira.CreateIssueLinkAsync(
-                    blockerTicket.JiraIssueKey,
-                    blockedTicket.JiraIssueKey,
-                    mapping.DependencyLinkType,
-                    opts,
-                    ct);
-
-                if (!ok)
+                if (!blockerLinksCache.TryGetValue(blockerTicket.JiraIssueKey, out var blockerLinks))
                 {
-                    var msg = $"Failed creating Jira link {linkKey}: {err}";
-                    await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
-                    await RecordEventAsync(requirement, "dependency_link_failed", false, msg, linkKey, ct);
-                    return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
-                        createdCount, reconciledCount, linkedCount, msg, RetryEligible: true);
+                    var (linksFound, fetchedLinks, linksErr) = await _jira.GetIssueLinksAsync(blockerTicket.JiraIssueKey, opts, ct);
+                    if (!linksFound)
+                    {
+                        var msg = $"Failed reading Jira links for {blockerTicket.JiraIssueKey}: {linksErr}";
+                        await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
+                        await RecordEventAsync(requirement, "dependency_link_failed", false, msg, linkKey, ct);
+                        return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
+                            createdCount, reconciledCount, linkedCount, msg, RetryEligible: true, alreadyProvisionedCount, linksRepairedCount);
+                    }
+                    blockerLinks = fetchedLinks;
+                    blockerLinksCache[blockerTicket.JiraIssueKey] = blockerLinks;
                 }
 
-                linkedCount++;
-                await RecordEventAsync(requirement, "dependency_linked", true,
-                    $"{blockerTicket.JiraIssueKey} {mapping.DependencyLinkType} {blockedTicket.JiraIssueKey}", linkKey, ct);
+                // 1. Detect and delete any reversed managed links (e.g. ET-2 blocks ET-1 when ET-1 must block ET-2)
+                var reversedLinks = blockerLinks
+                    .Where(l => string.Equals(l.LinkTypeName, mapping.DependencyLinkType, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(l.InwardIssueKey, blockedTicket.JiraIssueKey, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                bool hadRepair = false;
+                foreach (var rev in reversedLinks)
+                {
+                    var (delOk, delErr) = await _jira.DeleteIssueLinkAsync(rev.LinkId, opts, ct);
+                    if (!delOk)
+                    {
+                        var msg = $"Failed deleting reversed Jira link {rev.LinkId} ({blockedTicket.JiraIssueKey}->{blockerTicket.JiraIssueKey}): {delErr}";
+                        await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
+                        await RecordEventAsync(requirement, "dependency_link_failed", false, msg, linkKey, ct);
+                        return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
+                            createdCount, reconciledCount, linkedCount, msg, RetryEligible: true, alreadyProvisionedCount, linksRepairedCount);
+                    }
+                    blockerLinks.Remove(rev);
+                    hadRepair = true;
+                    await RecordEventAsync(requirement, "dependency_reversed_removed", true,
+                        $"Removed reversed link {blockedTicket.JiraIssueKey} {mapping.DependencyLinkType} {blockerTicket.JiraIssueKey} (id={rev.LinkId}).",
+                        rev.LinkId, ct);
+                }
+
+                // 2. Ensure expected outward link exists on blocker (blocker blocks blocked)
+                var hasExpected = blockerLinks.Any(l =>
+                    string.Equals(l.LinkTypeName, mapping.DependencyLinkType, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(l.OutwardIssueKey, blockedTicket.JiraIssueKey, StringComparison.OrdinalIgnoreCase));
+
+                if (!hasExpected)
+                {
+                    var (ok, err) = await _jira.CreateIssueLinkAsync(
+                        blockerTicket.JiraIssueKey,
+                        blockedTicket.JiraIssueKey,
+                        mapping.DependencyLinkType,
+                        opts,
+                        ct);
+
+                    if (!ok)
+                    {
+                        var msg = $"Failed creating Jira link {linkKey}: {err}";
+                        await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
+                        await RecordEventAsync(requirement, "dependency_link_failed", false, msg, linkKey, ct);
+                        return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
+                            createdCount, reconciledCount, linkedCount, msg, RetryEligible: true, alreadyProvisionedCount, linksRepairedCount);
+                    }
+
+                    blockerLinks.Add(new("created-local", mapping.DependencyLinkType, blockedTicket.JiraIssueKey, null));
+
+                    var priorEventExists = await db.RequirementSyncEvents.AsNoTracking()
+                        .AnyAsync(e =>
+                            e.RequirementId == requirement.RequirementId &&
+                            e.RequirementVersion == requirement.Version &&
+                            e.EventType == "dependency_linked" &&
+                            e.State == "Succeeded" &&
+                            e.ReceiptJson == linkKey, ct);
+
+                    if (hadRepair || priorEventExists)
+                    {
+                        linksRepairedCount++;
+                        await RecordEventAsync(requirement, "dependency_reconciled", true,
+                            $"Reconciled Jira link: {blockerTicket.JiraIssueKey} {mapping.DependencyLinkType} {blockedTicket.JiraIssueKey}", linkKey, ct);
+                    }
+                    else
+                    {
+                        linkedCount++;
+                        await RecordEventAsync(requirement, "dependency_linked", true,
+                            $"{blockerTicket.JiraIssueKey} {mapping.DependencyLinkType} {blockedTicket.JiraIssueKey}", linkKey, ct);
+                    }
+                }
+                else if (hadRepair)
+                {
+                    linksRepairedCount++;
+                }
             }
         }
 
@@ -193,9 +284,25 @@ public sealed class JiraProvisionerService
         }
 
         await SetStateAsync(requirement.Id, RequirementProcessingState.Completed, null, ct);
-        var summaryMsg = $"Provisioned {taskTicketMap.Count} task ticket(s) (created={createdCount}, reconciled={reconciledCount}, links={linkedCount}). Tickets left in non-executable initial status for manual Jira review.";
-        await RecordEventAsync(requirement, "provisioning_completed", true, summaryMsg, epicKey, ct);
-        return new ProvisioningResult(true, RequirementProcessingState.Completed, createdCount, reconciledCount, linkedCount, summaryMsg);
+        var receipt = JsonSerializer.Serialize(new
+        {
+            requirementId = parsed.RequirementId,
+            version = parsed.Version,
+            projectId = parsed.ProjectId,
+            jiraProjectKey = mapping.JiraProjectKey,
+            payloadHash = parsed.PayloadHash,
+            publicationPrNumber = requirement.PublicationPrNumber,
+            mergeCommitSha = requirement.MergeCommitSha,
+            blobSha = requirement.BlobSha,
+            createdCount,
+            reconciledCount,
+            linkedCount,
+            tickets = taskTicketMap.ToDictionary(kv => kv.Key, kv => kv.Value.JiraIssueKey)
+        }, FactoryJson.Options);
+        var summaryMsg = $"Provisioned {taskTicketMap.Count} task ticket(s) (created={createdCount}, alreadyProvisioned={alreadyProvisionedCount}, reconciledTickets={reconciledCount}, linksCreated={linkedCount}, linksRepaired={linksRepairedCount}). Tickets left in non-executable initial status '{mapping.InitialStatus}' for manual Jira review.";
+        await RecordEventAsync(requirement, "provisioning_completed", true, summaryMsg, receipt, ct);
+        return new ProvisioningResult(true, RequirementProcessingState.Completed, createdCount, reconciledCount, linkedCount, summaryMsg,
+            AlreadyProvisionedTickets: alreadyProvisionedCount, LinksRepaired: linksRepairedCount);
     }
 
     private async Task<(bool Success, bool Created, bool Reconciled, RequirementJiraTicket? Ticket, ProvisioningResult? FailureResult)>
@@ -214,6 +321,8 @@ public sealed class JiraProvisionerService
     {
         await using var db = await _dbFactory.CreateDbContextAsync(ct);
         var correlationKey = CanonicalJsonHasher.ComputeCorrelationKey(
+            requirement.ProjectId, requirement.RequirementId, requirement.Version, taskId);
+        var correlationToken = CanonicalJsonHasher.BuildCorrelationToken(
             requirement.ProjectId, requirement.RequirementId, requirement.Version, taskId);
         var correlationLabel = $"{mapping.CorrelationLabelPrefix}{correlationKey}";
 
@@ -270,7 +379,7 @@ public sealed class JiraProvisionerService
             components,
             parentIssueKey,
             mapping.CorrelationFieldId,
-            correlationKey,
+            correlationToken,
             opts,
             ct);
 
@@ -427,16 +536,96 @@ public sealed class JiraProvisionerService
         }
     }
 
+    public static PlannedJiraTicketSpec[] BuildPlannedTickets(
+        IncomingRequirement req,
+        ParsedApprovedRequirement parsed,
+        RequirementJiraMapping mapping)
+    {
+        var baseLabels = ParseLabels(mapping.LabelsJson, mapping.ReadyForAiLabel);
+        var components = ParseStringArray(mapping.ComponentsJson);
+        var list = new List<PlannedJiraTicketSpec>();
+
+        string? epicTaskId = null;
+        if (mapping.CreateParentEpic)
+        {
+            epicTaskId = "__EPIC__";
+            list.Add(new PlannedJiraTicketSpec(
+                TaskId: epicTaskId,
+                Kind: "epic",
+                IssueType: mapping.EpicIssueType,
+                InitialStatus: mapping.InitialStatus,
+                Summary: $"[{parsed.RequirementId}] {parsed.Title}",
+                Description: BuildEpicDescription(req, parsed),
+                TechnicalRequirements: parsed.TechnicalRequirements,
+                AcceptanceCriteria: parsed.AcceptanceCriteria,
+                Tests: parsed.TestingRequirements,
+                Dependencies: [],
+                DependencyLinkType: mapping.DependencyLinkType,
+                CorrelationToken: CanonicalJsonHasher.BuildCorrelationToken(parsed.ProjectId, parsed.RequirementId, parsed.Version, epicTaskId),
+                Labels: baseLabels,
+                Components: components,
+                ParentTaskId: null,
+                IsEpic: true));
+        }
+
+        foreach (var task in parsed.Tasks)
+        {
+            var blocksTasks = parsed.Tasks
+                .Where(other => other.DependsOn.Contains(task.Id, StringComparer.Ordinal))
+                .Select(other => other.Id)
+                .ToArray();
+
+            list.Add(new PlannedJiraTicketSpec(
+                TaskId: task.Id,
+                Kind: task.Kind,
+                IssueType: mapping.TaskIssueType,
+                InitialStatus: mapping.InitialStatus,
+                Summary: $"[{task.Id}] {task.Title}",
+                Description: BuildTaskDescription(req, parsed, task),
+                TechnicalRequirements: task.TechnicalRequirements,
+                AcceptanceCriteria: task.AcceptanceCriteria,
+                Tests: task.Tests,
+                Dependencies: task.DependsOn,
+                DependencyLinkType: mapping.DependencyLinkType,
+                CorrelationToken: CanonicalJsonHasher.BuildCorrelationToken(parsed.ProjectId, parsed.RequirementId, parsed.Version, task.Id),
+                Labels: baseLabels,
+                Components: components,
+                ParentTaskId: epicTaskId,
+                IsEpic: false,
+                BlocksTasks: blocksTasks));
+        }
+
+        return list.ToArray();
+    }
+
+    public static string[] FilterProductOutOfScope(string[]? outOfScope) =>
+        (outOfScope ?? [])
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !IsDryRunOnlyConstraint(s))
+            .ToArray();
+
+    private static bool IsDryRunOnlyConstraint(string item) =>
+        item.Contains("dry-run", StringComparison.OrdinalIgnoreCase) ||
+        item.Contains("dry run", StringComparison.OrdinalIgnoreCase);
+
     public static string BuildEpicDescription(IncomingRequirement req, ParsedApprovedRequirement parsed)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Requirement ID: {parsed.RequirementId} (v{parsed.Version})");
         sb.AppendLine($"Project: {parsed.ProjectId}");
-        sb.AppendLine($"Source Commit: {parsed.SourceCommit} (Knowledge Revision {parsed.KnowledgeRevision})");
+        sb.AppendLine($"Source Repository: {parsed.SourceRepository} @ {parsed.SourceCommit}");
+        sb.AppendLine($"Knowledge Snapshot: {parsed.KnowledgeCommit} (Revision {parsed.KnowledgeRevision})");
         sb.AppendLine($"GitHub Requirement Source: {req.GitHubBlobUrl}");
+        if (req.PublicationPrNumber.HasValue)
+            sb.AppendLine($"Publication PR: #{req.PublicationPrNumber} (merge: {req.MergeCommitSha ?? req.GitHubCommitSha})");
         sb.AppendLine($"Payload SHA-256: {parsed.PayloadHash}");
         sb.AppendLine();
         sb.AppendLine($"Objective: {parsed.Objective}");
+        sb.AppendLine();
+        sb.AppendLine("Scope:");
+        foreach (var s in parsed.Scope) sb.AppendLine($"- {s}");
+        sb.AppendLine();
+        sb.AppendLine("Out of Scope (Product Constraints):");
+        foreach (var o in FilterProductOutOfScope(parsed.OutOfScope)) sb.AppendLine($"- {o}");
         sb.AppendLine();
         sb.AppendLine("Functional Requirements:");
         foreach (var f in parsed.FunctionalRequirements) sb.AppendLine($"- {f}");
@@ -454,28 +643,54 @@ public sealed class JiraProvisionerService
 
     public static string BuildTaskDescription(IncomingRequirement req, ParsedApprovedRequirement parsed, ParsedApprovedTask task)
     {
+        var blocksTasks = parsed.Tasks
+            .Where(t => t.DependsOn.Contains(task.Id, StringComparer.Ordinal))
+            .Select(t => t.Id)
+            .ToArray();
+
         var sb = new StringBuilder();
         sb.AppendLine($"Requirement ID: {parsed.RequirementId} (v{parsed.Version})");
-        sb.AppendLine($"Task ID: {task.Id}");
+        sb.AppendLine($"Feature Task: {task.Id} (kind: {task.Kind})");
         sb.AppendLine($"Project: {parsed.ProjectId}");
-        sb.AppendLine($"Source Commit: {parsed.SourceCommit} (Knowledge Revision {parsed.KnowledgeRevision})");
+        sb.AppendLine($"Correlation Key: {CanonicalJsonHasher.BuildCorrelationToken(parsed.ProjectId, parsed.RequirementId, parsed.Version, task.Id)}");
+        sb.AppendLine($"Source Pin: {parsed.SourceRepository} @ {parsed.SourceCommit}");
+        sb.AppendLine($"Knowledge Pin: {parsed.KnowledgeCommit} (Revision {parsed.KnowledgeRevision})");
         sb.AppendLine($"GitHub Requirement Source: {req.GitHubBlobUrl}");
-        sb.AppendLine($"Impacted Modules: {string.Join(", ", task.ImpactedModules)}");
-        sb.AppendLine($"Dependencies: {(task.DependsOn.Length == 0 ? "None" : string.Join(", ", task.DependsOn))}");
+        if (req.PublicationPrNumber.HasValue)
+            sb.AppendLine($"Publication PR: #{req.PublicationPrNumber} (merge: {req.MergeCommitSha ?? req.GitHubCommitSha})");
+        sb.AppendLine($"Impacted Modules: {string.Join(", ", task.ModuleIds)}");
+        sb.AppendLine($"Blocked by: {(task.DependsOn.Length == 0 ? "None" : string.Join(", ", task.DependsOn))}");
+        if (blocksTasks.Length > 0)
+            sb.AppendLine($"Blocks: {string.Join(", ", blocksTasks)}");
         sb.AppendLine();
-        sb.AppendLine("Description:");
+        sb.AppendLine("Deliverable:");
+        sb.AppendLine(task.Deliverable);
+        sb.AppendLine();
+        sb.AppendLine("Feature Scope & Description:");
         sb.AppendLine(task.Description);
+        foreach (var sc in task.Scope) sb.AppendLine($"- {sc}");
         sb.AppendLine();
-        sb.AppendLine("Technical Instructions:");
-        foreach (var i in task.TechnicalInstructions) sb.AppendLine($"- {i}");
+        sb.AppendLine("Technical Requirements:");
+        foreach (var tr in task.TechnicalRequirements) sb.AppendLine($"- {tr}");
+        sb.AppendLine();
+        sb.AppendLine("Shared Requirement Constraints:");
+        foreach (var gtr in parsed.TechnicalRequirements) sb.AppendLine($"- {gtr}");
+        var productOutOfScope = FilterProductOutOfScope(parsed.OutOfScope);
+        if (productOutOfScope.Length > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Out of Scope (Product Constraints):");
+            foreach (var o in productOutOfScope) sb.AppendLine($"- {o}");
+        }
         sb.AppendLine();
         sb.AppendLine("Acceptance Criteria:");
         foreach (var a in task.AcceptanceCriteria) sb.AppendLine($"- {a}");
         sb.AppendLine();
-        sb.AppendLine("Testing Requirements:");
-        foreach (var ts in task.TestingRequirements) sb.AppendLine($"- {ts}");
+        sb.AppendLine("Testing Instructions:");
+        foreach (var ts in task.Tests) sb.AppendLine($"- {ts}");
+        foreach (var gts in parsed.TestingRequirements) sb.AppendLine($"- [Suite] {gts}");
         sb.AppendLine();
-        sb.AppendLine("Manual Review Gate: Review requirements and acceptance criteria in Jira before marking Ready for AI.");
+        sb.AppendLine("Manual Review Gate: Review requirements, dependencies and acceptance criteria in Jira before marking Ready for AI.");
         return sb.ToString();
     }
 }

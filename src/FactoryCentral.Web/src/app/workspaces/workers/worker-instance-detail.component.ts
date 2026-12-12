@@ -33,10 +33,17 @@ type DetailTab = 'overview' | 'terminal' | 'logs' | 'accounts' | 'environment' |
               <fc-status-badge [status]="w.runtimeState"></fc-status-badge>
               <fc-status-badge [status]="w.authState" [label]="'AI: ' + w.authState"></fc-status-badge>
               @if (poolEntry(); as pe) {
-                <fc-status-badge
-                  [status]="pe.worker.isDraining ? 'Draining' : (pe.worker.isPaused ? 'Paused' : (pe.worker.schedulingEnabled ? 'Ready' : 'Stopped'))"
-                  [label]="pe.worker.isDraining ? 'Pool: Draining' : (pe.worker.isPaused ? 'Pool: Paused' : (pe.worker.schedulingEnabled ? 'Pool: Eligible' : 'Pool: Disabled'))">
-                </fc-status-badge>
+                @if (pe.worker.isDraining) {
+                  <fc-status-badge status="Draining" label="Pool: Draining"></fc-status-badge>
+                } @else if (pe.worker.isPaused) {
+                  <fc-status-badge status="Paused" label="Pool: Paused"></fc-status-badge>
+                } @else if (!pe.worker.schedulingEnabled) {
+                  <fc-status-badge status="Stopped" label="Pool: Disabled"></fc-status-badge>
+                } @else if (w.runtimeState !== 'Running' || w.authState !== 'Authenticated') {
+                  <fc-status-badge status="Warning" [label]="w.runtimeState !== 'Running' ? 'Pool: Runtime Offline' : 'Pool: Auth Unknown'"></fc-status-badge>
+                } @else {
+                  <fc-status-badge status="Ready" label="Pool: Dispatch Ready"></fc-status-badge>
+                }
               } @else {
                 <span class="px-2 py-0.5 rounded text-[11px] border border-zinc-200 dark:border-zinc-800 text-zinc-500">Not in Pool</span>
               }
@@ -50,6 +57,7 @@ type DetailTab = 'overview' | 'terminal' | 'logs' | 'accounts' | 'environment' |
         @if (worker(); as w) {
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
             <button type="button" (click)="refreshAll()" class="px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900">Refresh</button>
+            <button type="button" (click)="renameWorker()" class="px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900">Rename</button>
             @if (w.runtimeState !== 'Running') {
               <button type="button" (click)="startWorker()" class="px-2.5 py-1.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 font-medium">Start</button>
             } @else {
@@ -770,6 +778,20 @@ export class WorkerInstanceDetailComponent implements OnInit, OnDestroy {
     await this.api.startWorker(this.workerId());
     this.feedback.set('Start requested.');
     await this.loadCore();
+  }
+
+  async renameWorker() {
+    const w = this.worker();
+    if (!w) return;
+    const nextName = prompt('Enter new worker display name:', w.displayName)?.trim();
+    if (!nextName || nextName === w.displayName) return;
+    try {
+      await this.api.patchWorker(w.id, { displayName: nextName });
+      this.feedback.set(`Renamed worker to '${nextName}'.`);
+      await this.loadCore();
+    } catch (e: any) {
+      this.feedback.set(e?.error?.error || 'Failed to rename worker.');
+    }
   }
 
   async stopWorker() {

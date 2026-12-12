@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
+import { Component, HostListener, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
 import { Subscription } from 'rxjs';
@@ -40,7 +40,7 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
         <div class="px-3 py-2 rounded text-xs border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">{{ feedback() }}</div>
       }
 
-      <div class="border border-zinc-200 dark:border-zinc-800 rounded-lg overflow-hidden bg-white dark:bg-zinc-900/60">
+      <div class="border border-zinc-200 dark:border-zinc-800 rounded-lg overflow-visible bg-white dark:bg-zinc-900/60">
         <table class="w-full text-left border-collapse text-xs">
           <thead class="bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 uppercase text-[11px]">
             <tr>
@@ -66,26 +66,54 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
                     <div class="text-[10px] font-mono text-zinc-400 mt-0.5 truncate max-w-[140px]">{{ w.safeAccountLabel }}</div>
                   }
                 </td>
-                <td class="px-4 py-2.5" (click)="$event.stopPropagation()">
+                <td class="px-4 py-3" (click)="$event.stopPropagation()">
                   @if (w.inPool) {
-                    <fc-status-badge [status]="w.isPaused ? 'Paused' : 'Ready'" [label]="w.isPaused ? 'Paused' : 'Registered'"></fc-status-badge>
+                    @if (w.isPaused) {
+                      <fc-status-badge status="Paused" label="Paused"></fc-status-badge>
+                    } @else if (w.isDraining) {
+                      <fc-status-badge status="Draining" label="Draining"></fc-status-badge>
+                    } @else if (!w.schedulingEnabled) {
+                      <fc-status-badge status="Stopped" label="Disabled"></fc-status-badge>
+                    } @else if (w.runtimeState !== 'Running' || w.authState !== 'Authenticated') {
+                      <fc-status-badge status="Warning" [label]="w.runtimeState !== 'Running' ? 'Runtime Offline' : 'Auth Unknown'"></fc-status-badge>
+                    } @else {
+                      <fc-status-badge status="Ready" label="Dispatch Ready"></fc-status-badge>
+                    }
                   } @else {
-                    <button type="button" (click)="registerPool(w)" class="text-[11px] underline text-zinc-600 dark:text-zinc-400">Register</button>
+                    <button type="button" (click)="registerPool(w)" class="text-xs underline text-zinc-600 dark:text-zinc-400">Register</button>
                   }
                 </td>
                 <td class="px-4 py-2.5 font-mono text-[11px] text-zinc-500">
                   {{ w.sshEnabled ? ((w.networkAlias || w.displayName) + ':' + w.sshInternalPort) : 'Disabled' }}
                 </td>
-                <td class="px-4 py-2.5 text-right space-x-1 whitespace-nowrap" (click)="$event.stopPropagation()">
-                  <a [routerLink]="['/workers/instances', w.id]" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-block">Open Detail →</a>
-                  <a [routerLink]="['/workers/instances', w.id]" [queryParams]="{ tab: 'terminal' }" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-block">Terminal</a>
-                  @if (w.runtimeState !== 'Running') {
-                    <button type="button" (click)="start(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700">Start</button>
-                  } @else {
-                    <button type="button" (click)="stop(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700">Stop</button>
-                  }
-                  <button type="button" (click)="restart(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700">Restart</button>
-                  <button type="button" (click)="remove(w)" class="px-2 py-1 rounded border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400">Delete</button>
+                <td class="px-4 py-2.5 text-right whitespace-nowrap" (click)="$event.stopPropagation()">
+                  <div class="inline-flex items-center gap-1 relative">
+                    @if (w.runtimeState !== 'Running') {
+                      <button type="button" (click)="start(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800">Start</button>
+                    } @else {
+                      <button type="button" (click)="stop(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800">Stop</button>
+                    }
+                    <button type="button" (click)="restart(w)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800">Restart</button>
+                    <button type="button" (click)="toggleMenu(w.id, $event)" class="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800">More ▾</button>
+
+                    @if (openMenuId() === w.id) {
+                      <div class="absolute right-0 top-full mt-1 w-36 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg py-1 z-30 text-left">
+                        <a [routerLink]="['/workers/instances', w.id]" [queryParams]="{ tab: 'terminal' }" (click)="openMenuId.set(null)"
+                           class="block w-full px-3 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200">
+                          Terminal
+                        </a>
+                        <button type="button" (click)="openRename(w); openMenuId.set(null)"
+                                class="block w-full text-left px-3 py-1.5 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200">
+                          Rename
+                        </button>
+                        <div class="my-1 border-t border-zinc-200 dark:border-zinc-800"></div>
+                        <button type="button" (click)="remove(w); openMenuId.set(null)"
+                                class="block w-full text-left px-3 py-1.5 text-xs hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400">
+                          Delete
+                        </button>
+                      </div>
+                    }
+                  </div>
                 </td>
               </tr>
             } @empty {
@@ -120,6 +148,21 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
           </div>
         </form>
       </fc-detail-drawer>
+
+      <!-- Rename Worker Drawer -->
+      <fc-detail-drawer [open]="renameOpen()" title="Rename Worker" subtitle="Update Display Name" (close)="renameOpen.set(false)">
+        <form (ngSubmit)="saveRename()" class="space-y-3 text-sm">
+          <div>
+            <label class="block text-xs font-medium mb-1">Display Name</label>
+            <input name="rn" [(ngModel)]="renameForm.displayName" required maxlength="80"
+                   class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+          </div>
+          <div class="pt-2 flex justify-end gap-2">
+            <button type="button" (click)="renameOpen.set(false)" class="px-3.5 py-2 text-xs rounded border border-zinc-300 dark:border-zinc-700">Cancel</button>
+            <button type="submit" class="px-3.5 py-2 text-xs font-medium rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">Save Name</button>
+          </div>
+        </form>
+      </fc-detail-drawer>
     </div>
   `
 })
@@ -132,11 +175,14 @@ export class WorkerInstancesComponent implements OnInit, OnDestroy {
   readonly workers = signal<ManagedWorkerDto[]>([]);
   readonly templates = signal<TemplateWrapperDto[]>([]);
   readonly createOpen = signal(false);
+  readonly renameOpen = signal(false);
+  readonly openMenuId = signal<string | null>(null);
   readonly feedback = signal('');
   readonly search = signal('');
   readonly stateFilter = signal('');
   readonly loading = signal(true);
   newForm = { displayName: '', templateId: '' };
+  renameForm = { id: '', displayName: '' };
 
   readonly filtered = computed(() => {
     const q = this.search().toLowerCase();
@@ -172,6 +218,16 @@ export class WorkerInstancesComponent implements OnInit, OnDestroy {
     }
   }
 
+  @HostListener('document:click')
+  closeMenu() {
+    if (this.openMenuId()) this.openMenuId.set(null);
+  }
+
+  toggleMenu(id: string, event: Event) {
+    event.stopPropagation();
+    this.openMenuId.set(this.openMenuId() === id ? null : id);
+  }
+
   openDetail(w: ManagedWorkerDto) {
     this.router.navigate(['/workers/instances', w.id]);
   }
@@ -179,6 +235,24 @@ export class WorkerInstancesComponent implements OnInit, OnDestroy {
   openCreate() {
     this.newForm.displayName = '';
     this.createOpen.set(true);
+  }
+
+  openRename(w: ManagedWorkerDto) {
+    this.renameForm = { id: w.id, displayName: w.displayName };
+    this.renameOpen.set(true);
+  }
+
+  async saveRename() {
+    const name = this.renameForm.displayName.trim();
+    if (!name) return;
+    try {
+      await this.api.patchWorker(this.renameForm.id, { displayName: name });
+      this.renameOpen.set(false);
+      this.feedback.set(`Renamed worker to '${name}'.`);
+      await this.load();
+    } catch (err: any) {
+      this.feedback.set(err?.error?.error || 'Failed to rename worker.');
+    }
   }
 
   async createWorker() {

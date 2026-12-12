@@ -3,43 +3,42 @@ export interface SidebarItem {
   route: string;
 }
 
+export type WorkspaceIcon = 'dashboard' | 'workers' | 'control-center' | 'requirements' | 'settings';
+
 export interface WorkspaceDefinition {
-  id: 'overview' | 'workers' | 'control-center' | 'requirements' | 'settings';
+  id: 'dashboard' | 'workers' | 'control-center' | 'requirements' | 'settings';
   label: string;
-  shortCode: string;
+  icon: WorkspaceIcon;
   defaultRoute: string;
   items: SidebarItem[];
 }
 
 export const WORKSPACES: WorkspaceDefinition[] = [
   {
-    id: 'overview',
-    label: 'Overview',
-    shortCode: 'OV',
-    defaultRoute: '/overview/dashboard',
+    id: 'dashboard',
+    label: 'Dashboard',
+    icon: 'dashboard',
+    defaultRoute: '/dashboard',
     items: [
-      { label: 'Global Dashboard', route: '/overview/dashboard' },
-      { label: 'System Health', route: '/overview/health' }
+      { label: 'Dashboard & Health', route: '/dashboard' }
     ]
   },
   {
     id: 'workers',
     label: 'Workers',
-    shortCode: 'WK',
+    icon: 'workers',
     defaultRoute: '/workers/instances',
     items: [
-      { label: 'Overview', route: '/workers/overview' },
-      { label: 'Worker Templates', route: '/workers/templates' },
-      { label: 'Worker Instances', route: '/workers/instances' }
+      { label: 'Worker Instances', route: '/workers/instances' },
+      { label: 'Worker Templates', route: '/workers/templates' }
     ]
   },
   {
     id: 'control-center',
     label: 'Control Center',
-    shortCode: 'CC',
+    icon: 'control-center',
     defaultRoute: '/control-center/projects',
     items: [
-      { label: 'Overview', route: '/control-center/overview' },
       { label: 'Projects', route: '/control-center/projects' },
       { label: 'Worker Pool', route: '/control-center/pool' },
       { label: 'Execution Queue', route: '/control-center/queue' },
@@ -49,24 +48,21 @@ export const WORKSPACES: WorkspaceDefinition[] = [
   {
     id: 'requirements',
     label: 'Requirement Sync',
-    shortCode: 'RS',
-    defaultRoute: '/requirements/overview',
+    icon: 'requirements',
+    defaultRoute: '/requirements',
     items: [
-      { label: 'Overview', route: '/requirements/overview' },
-      { label: 'Incoming Requirements', route: '/requirements/incoming' },
-      { label: 'Processing History', route: '/requirements/history' },
-      { label: 'Jira Mapping', route: '/requirements/mapping' }
+      { label: 'Requirements', route: '/requirements' },
+      { label: 'Processing History', route: '/requirements/history' }
     ]
   },
   {
     id: 'settings',
     label: 'Settings',
-    shortCode: 'ST',
+    icon: 'settings',
     defaultRoute: '/settings/general',
     items: [
       { label: 'General', route: '/settings/general' },
-      { label: 'Integrations', route: '/settings/integrations' },
-      { label: 'Credentials', route: '/settings/credentials' },
+      { label: 'Integrations & Credentials', route: '/settings/integrations' },
       { label: 'System Logs', route: '/settings/logs' }
     ]
   }

@@ -21,7 +21,25 @@ public sealed record GitHubCommitProvenance(
     string? SignatureReason,
     string? HtmlUrl,
     string? CommittedAt,
-    string? Error = null);
+    string? Error = null,
+    long? RepositoryId = null,
+    long? AuthorId = null,
+    int? PullRequestNumber = null,
+    bool? PullRequestMerged = null,
+    string? PullRequestBaseRef = null,
+    long? PullRequestBaseRepoId = null,
+    long? PullRequestHeadRepoId = null,
+    long? PullRequestUserId = null,
+    string? PullRequestUserLogin = null,
+    long? MergedById = null,
+    string? MergedByLogin = null,
+    string? MergeCommitSha = null,
+    int? MergeCommitParentCount = null,
+    string? FileBlobSha = null,
+    int? PullRequestChangedFileCount = null,
+    string? PullRequestFileStatus = null,
+    bool? FileAbsentInMergeParent = null,
+    string? PullRequestHeadFileBlobSha = null);
 
 public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposable
 {
@@ -618,6 +636,239 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
         {
             return new(false, "", null, null, null, null, false, null, null, null,
                 RedactMessage($"GitHub commit provenance lookup failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool Success, byte[]? Bytes, string? BlobSha, string? Error)> GetRawFileBytesAsync(
+        string owner, string repo, string path, string gitRef, string? token, CancellationToken ct)
+    {
+        try
+        {
+            var escapedPath = string.Join("/", path.Split('/').Select(Uri.EscapeDataString));
+            using var request = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/contents/{escapedPath}?ref={Uri.EscapeDataString(gitRef)}",
+                token);
+            using var response = await _http.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return (false, null, null, $"File '{path}' not found at ref '{gitRef}'.");
+            if (!response.IsSuccessStatusCode)
+                return (false, null, null, RedactMessage(ExtractMessage(body) ?? $"GitHub returned HTTP {(int)response.StatusCode}.", token));
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var sha = root.TryGetProperty("sha", out var sEl) ? sEl.GetString() : null;
+            if (!string.IsNullOrEmpty(sha))
+            {
+                using var blobReq = NewRequest(HttpMethod.Get,
+                    $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/git/blobs/{Uri.EscapeDataString(sha)}",
+                    token);
+                using var blobResp = await _http.SendAsync(blobReq, ct);
+                var blobBody = await blobResp.Content.ReadAsStringAsync(ct);
+                if (blobResp.IsSuccessStatusCode)
+                {
+                    using var blobDoc = JsonDocument.Parse(blobBody);
+                    if (blobDoc.RootElement.TryGetProperty("content", out var bContent) && bContent.ValueKind == JsonValueKind.String)
+                    {
+                        var rawB64 = (bContent.GetString() ?? "").Replace("\n", "", StringComparison.Ordinal).Replace("\r", "", StringComparison.Ordinal);
+                        return (true, Convert.FromBase64String(rawB64), sha, null);
+                    }
+                }
+            }
+
+            if (root.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.String)
+            {
+                var cleaned = (contentEl.GetString() ?? "").Replace("\n", "", StringComparison.Ordinal).Replace("\r", "", StringComparison.Ordinal);
+                return (true, Convert.FromBase64String(cleaned), sha, null);
+            }
+
+            return (false, null, sha, "File bytes missing from GitHub response.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or FormatException ||
+            (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return (false, null, null, RedactMessage($"GitHub raw file fetch failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<GitHubCommitProvenance> GetMergedPrProvenanceAsync(
+        string owner, string repo, string branch, string path, string? fileBlobShaOnBranch, string? token, CancellationToken ct)
+    {
+        var baseCommit = await GetLatestFileCommitProvenanceAsync(owner, repo, branch, path, token, ct);
+        if (!baseCommit.Found || string.IsNullOrWhiteSpace(baseCommit.Sha))
+            return baseCommit;
+
+        try
+        {
+            long? repoId = null;
+            using (var repoReq = NewRequest(HttpMethod.Get, $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}", token))
+            using (var repoResp = await _http.SendAsync(repoReq, ct))
+            {
+                if (!repoResp.IsSuccessStatusCode)
+                    return baseCommit with { Error = $"Failed querying repository metadata: HTTP {(int)repoResp.StatusCode}." };
+                using var rDoc = JsonDocument.Parse(await repoResp.Content.ReadAsStringAsync(ct));
+                if (rDoc.RootElement.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out var rid))
+                    repoId = rid;
+            }
+
+            // Inspect merge commit parents
+            string? parentSha = null;
+            int parentCount = 0;
+            using (var commitReq = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/commits/{Uri.EscapeDataString(baseCommit.Sha)}", token))
+            using (var commitResp = await _http.SendAsync(commitReq, ct))
+            {
+                if (!commitResp.IsSuccessStatusCode)
+                    return baseCommit with { RepositoryId = repoId, Error = $"Failed inspecting commit {baseCommit.Sha}: HTTP {(int)commitResp.StatusCode}." };
+                using var cDoc = JsonDocument.Parse(await commitResp.Content.ReadAsStringAsync(ct));
+                if (cDoc.RootElement.TryGetProperty("parents", out var parentsEl) && parentsEl.ValueKind == JsonValueKind.Array)
+                {
+                    parentCount = parentsEl.GetArrayLength();
+                    if (parentCount > 0 && parentsEl[0].TryGetProperty("sha", out var ps))
+                        parentSha = ps.GetString();
+                }
+            }
+
+            // Check whether file was absent in merge parent commit
+            bool? absentInParent = null;
+            if (!string.IsNullOrWhiteSpace(parentSha))
+            {
+                var escapedPath = string.Join("/", path.Split('/').Select(Uri.EscapeDataString));
+                using var parentFileReq = NewRequest(HttpMethod.Get,
+                    $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/contents/{escapedPath}?ref={Uri.EscapeDataString(parentSha)}", token);
+                using var parentFileResp = await _http.SendAsync(parentFileReq, ct);
+                absentInParent = parentFileResp.StatusCode == HttpStatusCode.NotFound;
+            }
+
+            // Lookup associated PRs for this commit
+            int? prNumber = null;
+            using (var pullsReq = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/commits/{Uri.EscapeDataString(baseCommit.Sha)}/pulls", token))
+            using (var pullsResp = await _http.SendAsync(pullsReq, ct))
+            {
+                if (pullsResp.IsSuccessStatusCode)
+                {
+                    using var pArr = JsonDocument.Parse(await pullsResp.Content.ReadAsStringAsync(ct));
+                    if (pArr.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var prEl in pArr.RootElement.EnumerateArray())
+                        {
+                            var mcSha = prEl.TryGetProperty("merge_commit_sha", out var mcEl) ? mcEl.GetString() : null;
+                            var baseRef = prEl.TryGetProperty("base", out var bEl) && bEl.TryGetProperty("ref", out var brEl) ? brEl.GetString() : null;
+                            if (string.Equals(mcSha, baseCommit.Sha, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(baseRef, branch, StringComparison.Ordinal))
+                            {
+                                prNumber = prEl.TryGetProperty("number", out var numEl) && numEl.TryGetInt32(out var pn) ? pn : null;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!prNumber.HasValue)
+            {
+                return baseCommit with
+                {
+                    RepositoryId = repoId,
+                    MergeCommitSha = baseCommit.Sha,
+                    MergeCommitParentCount = parentCount,
+                    FileBlobSha = fileBlobShaOnBranch,
+                    FileAbsentInMergeParent = absentInParent
+                };
+            }
+
+            bool prMerged = false;
+            string? prBaseRef = null, mergeSha = null, prUserLogin = null, mergedByLogin = null, prHeadSha = null;
+            long? baseRepoId = null, headRepoId = null, prUserId = null, mergedById = null;
+            using (var prReq = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/pulls/{prNumber.Value}", token))
+            using (var prResp = await _http.SendAsync(prReq, ct))
+            {
+                if (!prResp.IsSuccessStatusCode)
+                    return baseCommit with { RepositoryId = repoId, PullRequestNumber = prNumber, Error = $"Failed inspecting PR #{prNumber}: HTTP {(int)prResp.StatusCode}." };
+                using var prDoc = JsonDocument.Parse(await prResp.Content.ReadAsStringAsync(ct));
+                var prRoot = prDoc.RootElement;
+                prMerged = prRoot.TryGetProperty("merged", out var mEl) && mEl.ValueKind == JsonValueKind.True;
+                mergeSha = prRoot.TryGetProperty("merge_commit_sha", out var mcsEl) ? mcsEl.GetString() : null;
+                if (prRoot.TryGetProperty("base", out var bObj))
+                {
+                    prBaseRef = bObj.TryGetProperty("ref", out var r) ? r.GetString() : null;
+                    if (bObj.TryGetProperty("repo", out var brObj) && brObj.TryGetProperty("id", out var brid) && brid.TryGetInt64(out var brIdVal))
+                        baseRepoId = brIdVal;
+                }
+                if (prRoot.TryGetProperty("head", out var hObj))
+                {
+                    prHeadSha = hObj.TryGetProperty("sha", out var hs) ? hs.GetString() : null;
+                    if (hObj.TryGetProperty("repo", out var hrObj) && hrObj.ValueKind == JsonValueKind.Object &&
+                        hrObj.TryGetProperty("id", out var hrid) && hrid.TryGetInt64(out var hrIdVal))
+                        headRepoId = hrIdVal;
+                }
+                if (prRoot.TryGetProperty("user", out var uObj) && uObj.ValueKind == JsonValueKind.Object)
+                {
+                    prUserLogin = uObj.TryGetProperty("login", out var ul) ? ul.GetString() : null;
+                    if (uObj.TryGetProperty("id", out var uid) && uid.TryGetInt64(out var uidVal))
+                        prUserId = uidVal;
+                }
+                if (prRoot.TryGetProperty("merged_by", out var mbObj) && mbObj.ValueKind == JsonValueKind.Object)
+                {
+                    mergedByLogin = mbObj.TryGetProperty("login", out var mbl) ? mbl.GetString() : null;
+                    if (mbObj.TryGetProperty("id", out var mbid) && mbid.TryGetInt64(out var mbIdVal))
+                        mergedById = mbIdVal;
+                }
+            }
+
+            int changedFileCount = 0;
+            string? prFileStatus = null;
+            string? prFileBlobSha = null;
+            using (var filesReq = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/pulls/{prNumber.Value}/files?per_page=10", token))
+            using (var filesResp = await _http.SendAsync(filesReq, ct))
+            {
+                if (filesResp.IsSuccessStatusCode)
+                {
+                    using var fDoc = JsonDocument.Parse(await filesResp.Content.ReadAsStringAsync(ct));
+                    if (fDoc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        changedFileCount = fDoc.RootElement.GetArrayLength();
+                        foreach (var f in fDoc.RootElement.EnumerateArray())
+                        {
+                            var fn = f.TryGetProperty("filename", out var fnEl) ? fnEl.GetString() : null;
+                            if (string.Equals(fn, path, StringComparison.Ordinal))
+                            {
+                                prFileStatus = f.TryGetProperty("status", out var stEl) ? stEl.GetString() : null;
+                                prFileBlobSha = f.TryGetProperty("sha", out var shEl) ? shEl.GetString() : null;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return baseCommit with
+            {
+                RepositoryId = repoId,
+                PullRequestNumber = prNumber,
+                PullRequestMerged = prMerged,
+                PullRequestBaseRef = prBaseRef,
+                PullRequestBaseRepoId = baseRepoId,
+                PullRequestHeadRepoId = headRepoId,
+                PullRequestUserId = prUserId,
+                PullRequestUserLogin = prUserLogin,
+                MergedById = mergedById,
+                MergedByLogin = mergedByLogin,
+                MergeCommitSha = mergeSha ?? baseCommit.Sha,
+                MergeCommitParentCount = parentCount,
+                FileBlobSha = fileBlobShaOnBranch,
+                PullRequestChangedFileCount = changedFileCount,
+                PullRequestFileStatus = prFileStatus,
+                FileAbsentInMergeParent = absentInParent,
+                PullRequestHeadFileBlobSha = prFileBlobSha
+            };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException ||
+            (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return baseCommit with { Error = RedactMessage($"GitHub merged PR provenance lookup failed: {ex.Message}", token) };
         }
     }
 

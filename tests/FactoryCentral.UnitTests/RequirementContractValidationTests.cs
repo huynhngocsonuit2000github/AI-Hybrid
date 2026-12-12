@@ -1,58 +1,93 @@
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using FactoryCentral.Domain.Requirements;
-using FactoryCentral.Infrastructure.DataMigration;
 using FactoryCentral.Infrastructure.GitHub;
+using FactoryCentral.Infrastructure.Jira;
 using FactoryCentral.Infrastructure.Persistence;
 using FactoryCentral.Infrastructure.Requirements;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 
 namespace FactoryCentral.UnitTests;
 
 public class RequirementContractValidationTests
 {
-    private static readonly string ValidExampleJson = File.ReadAllText(@"D:\AI-Hybrid\contracts\requirement.approved.example.json");
+    private static readonly string OfficialSampleJson = File.ReadAllText(@"D:\AI-Hybrid\contracts\requirement.approved.example.json");
+    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\entertainment-req-v1.json");
+    private static readonly string RealEntertainmentJson = Encoding.UTF8.GetString(RealEntertainmentBytes);
 
-    private static string BuildAndHash(Action<Dictionary<string, object?>> mutate)
+    private static string Reapprove(Dictionary<string, object?> dict)
     {
-        var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
-        mutate(dict);
         var jsonWithoutRehash = JsonSerializer.Serialize(dict);
-        dict["payloadHash"] = CanonicalJsonHasher.ComputePayloadHash(jsonWithoutRehash);
+        var hash = CanonicalJsonHasher.ComputePayloadHash(jsonWithoutRehash);
+        dict["payloadHash"] = hash;
+        var idStr = dict["id"] is JsonElement idEl ? idEl.GetString()! : dict["id"]!.ToString()!;
+        var verInt = dict["version"] is JsonElement vEl ? vEl.GetInt32() : Convert.ToInt32(dict["version"]);
+        dict["approval"] = new Dictionary<string, object?>
+        {
+            ["method"] = "chatgpt-explicit",
+            ["approvedAt"] = "2026-12-11T15:48:06Z",
+            ["statement"] = CanonicalJsonHasher.BuildApprovalStatement(idStr, verInt, hash),
+            ["approvedPayloadHash"] = hash
+        };
         return JsonSerializer.Serialize(dict);
     }
 
-    [Fact]
-    public void ValidApprovedExample_PassesCSharpValidator_AndMatchesCanonicalHash()
+    private static string BuildAndHash(Action<Dictionary<string, object?>> mutate)
     {
-        var outcome = ApprovedRequirementValidator.ValidatePayload(ValidExampleJson);
-        Assert.True(outcome.IsValid, string.Join("; ", outcome.Errors));
-        Assert.NotNull(outcome.Parsed);
-        Assert.Equal("REQ-8f4d2c10-4b21-4e7a-9c31-0f45e1a2b3c4", outcome.Parsed!.RequirementId);
-        Assert.Equal(2, outcome.Parsed.Tasks.Length);
-        Assert.Equal("ac06901823234c2ff1c62ce484a27ff19350f70fc1c44d06389b18ecd1df4399", outcome.Parsed.PayloadHash);
+        var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(RealEntertainmentJson)!;
+        mutate(dict);
+        return Reapprove(dict);
     }
 
     [Fact]
-    public void DraftOrNullApproval_IsRejected()
+    public void OfficialGoldenHash_AndRealEntertainmentFixture_MatchCanonicalSha256()
     {
-        var draftJson = ValidExampleJson.Replace("\"approved\"", "\"draft\"");
+        // Golden hash check from application-factory-knowledge REQUIREMENT_CONTRACT.md
+        Assert.Equal("b3f6d4ebf04c8a4f2141b7e62a538ceec89525880f70d0097a11546f187ec719",
+            CanonicalJsonHasher.ComputePayloadHash(OfficialSampleJson));
+
+        // Reserved synthetic example ID MUST be rejected by Handler validator
+        var sampleOutcome = ApprovedRequirementValidator.ValidatePayload(OfficialSampleJson);
+        Assert.False(sampleOutcome.IsValid);
+        Assert.Contains(sampleOutcome.Errors, e => e.Contains("Reserved synthetic sample ID", StringComparison.OrdinalIgnoreCase));
+
+        // Real Entertainment v0001.json raw bytes MUST pass strict canonical byte + SHA-256 + DAG validation
+        var outcome = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes);
+        Assert.True(outcome.IsValid, string.Join("; ", outcome.Errors));
+        Assert.NotNull(outcome.Parsed);
+        Assert.Equal("REQ-8cc6f4a5-ab6e-430e-9535-22a4aef712fb", outcome.Parsed!.RequirementId);
+        Assert.Equal("b031730e6c3afdeb9cfe663a11319b9e3d27b2f7b3c9d4685dd71bc65bad764c", outcome.Parsed.PayloadHash);
+        Assert.Equal(3, outcome.Parsed.Tasks.Length);
+        Assert.Equal(["TASK-001", "TASK-002", "TASK-003"], outcome.Parsed.Tasks.Select(t => t.Id).ToArray());
+    }
+
+    [Fact]
+    public void NonCanonicalBytes_Bom_Crlf_DraftOrNullApproval_AreRejected()
+    {
+        var withBom = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(RealEntertainmentBytes).ToArray();
+        Assert.False(ApprovedRequirementValidator.ValidatePayloadBytes(withBom).IsValid);
+
+        var withCrlf = Encoding.UTF8.GetBytes(RealEntertainmentJson.Replace("\n", "\r\n"));
+        Assert.False(ApprovedRequirementValidator.ValidatePayloadBytes(withCrlf).IsValid);
+
+        var draftJson = RealEntertainmentJson.Replace("\"status\":\"approved\"", "\"status\":\"draft\"");
         var draftOutcome = ApprovedRequirementValidator.ValidatePayload(draftJson);
         Assert.False(draftOutcome.IsValid);
         Assert.Contains(draftOutcome.Errors, e => e.Contains("approved", StringComparison.OrdinalIgnoreCase));
 
-        using var doc = JsonDocument.Parse(ValidExampleJson);
-        var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
+        var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(RealEntertainmentJson)!;
         dict["approval"] = null;
-        var nullAppOutcome = ApprovedRequirementValidator.ValidatePayload(JsonSerializer.Serialize(dict));
-        Assert.False(nullAppOutcome.IsValid);
+        Assert.False(ApprovedRequirementValidator.ValidatePayload(JsonSerializer.Serialize(dict)).IsValid);
     }
 
     [Fact]
     public void TamperedPayloadHashMismatch_IsRejected()
     {
-        var tampered = ValidExampleJson.Replace(
-            "Add keyboard shortcut overlay to watch player",
-            "Tampered requirement title");
+        var tampered = RealEntertainmentJson.Replace(
+            "Google Login & Authentication",
+            "Tampered feature title");
         var outcome = ApprovedRequirementValidator.ValidatePayload(tampered);
         Assert.False(outcome.IsValid);
         Assert.Contains(outcome.Errors, e => e.Contains("integrity check failed", StringComparison.OrdinalIgnoreCase));
@@ -61,11 +96,10 @@ public class RequirementContractValidationTests
     [Fact]
     public void DependencyCyclesAndUnknownDependencies_AreRejected()
     {
-        using var doc = JsonDocument.Parse(ValidExampleJson);
-        var rootDict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(ValidExampleJson)!;
+        var rootDict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(RealEntertainmentJson)!;
         var tasks = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(rootDict["tasks"].GetRawText())!;
 
-        // 2-node cycle: TASK-001 depends on TASK-002 (and TASK-002 already depends on TASK-001)
+        // Cycle: TASK-001 depends on TASK-002 (which already depends on TASK-001)
         tasks[0]["dependsOn"] = new[] { "TASK-002" };
         var cycleJson = BuildAndHash(d => d["tasks"] = tasks);
         var cycleOutcome = ApprovedRequirementValidator.ValidatePayload(cycleJson);
@@ -81,47 +115,68 @@ public class RequirementContractValidationTests
     }
 
     [Fact]
-    public void PublicationProvenance_FailsClosed_OnUnauthenticatedOrUnauthorizedPublisher()
+    public void PublicationProvenance_EnforcesMergedPr_RepoId_ActorId_AndRejectsForkOrDirectPush()
     {
         var cfg = new RequirementSourceConfig
         {
             RepoOwner = "huynhngocsonuit2000github",
             RepoName = "application-factory-knowledge",
+            ExpectedRepositoryId = 1488766833,
             Branch = "main",
             AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]",
-            RequireCommitSignature = true
+            AuthorizedActorIdsJson = "[120291698]",
+            RequireMergedPrProvenance = true,
+            RequireCommitSignature = false
         };
-        var parsed = ApprovedRequirementValidator.ValidatePayload(ValidExampleJson).Parsed!;
+        var parsed = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes).Parsed!;
 
-        // Spoofed git commit author email without GitHub login -> must reject
-        var spoofed = new GitHubCommitProvenance(true, new string('a', 40), null, null,
-            "huynhngocsonuit2000github", "spoof@example.com", false, "unsigned", null, null);
-        var (ok1, detail1) = ApprovedRequirementValidator.VerifyPublicationProvenance(
-            cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, spoofed, parsed.Approval);
-        Assert.False(ok1);
-        Assert.Contains("Fail-closed", detail1);
+        var validPr2 = new GitHubCommitProvenance(
+            Found: true,
+            Sha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+            AuthorLogin: "huynhngocsonuit2000github",
+            CommitterLogin: "web-flow",
+            CommitAuthorName: "Son Huynh",
+            CommitAuthorEmail: "hidden@users.noreply.github.com",
+            SignatureVerified: false,
+            SignatureReason: "unsigned",
+            HtmlUrl: null,
+            CommittedAt: "2026-12-11T15:50:00Z",
+            RepositoryId: 1488766833,
+            AuthorId: 120291698,
+            PullRequestNumber: 2,
+            PullRequestMerged: true,
+            PullRequestBaseRef: "main",
+            PullRequestBaseRepoId: 1488766833,
+            PullRequestHeadRepoId: 1488766833,
+            PullRequestUserId: 120291698,
+            PullRequestUserLogin: "huynhngocsonuit2000github",
+            MergedById: 120291698,
+            MergedByLogin: "huynhngocsonuit2000github",
+            MergeCommitSha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+            MergeCommitParentCount: 1,
+            FileBlobSha: "blob123",
+            PullRequestChangedFileCount: 1,
+            PullRequestFileStatus: "added",
+            FileAbsentInMergeParent: true,
+            PullRequestHeadFileBlobSha: "blob123");
 
-        // Unauthorized publisher login -> must reject
-        var otherActor = new GitHubCommitProvenance(true, new string('a', 40), "random-fork-user", "random-fork-user",
-            "Random", "r@example.com", true, "valid", null, null);
-        var (ok2, detail2) = ApprovedRequirementValidator.VerifyPublicationProvenance(
-            cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, otherActor, parsed.Approval);
-        Assert.False(ok2);
-        Assert.Contains("not in the authorized publishers allowlist", detail2);
+        Assert.True(ApprovedRequirementValidator.VerifyPublicationProvenance(cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, validPr2, parsed).Trusted);
 
-        // Unsigned commit when signature required -> must reject
-        var unsignedAuthorized = new GitHubCommitProvenance(true, new string('a', 40), "huynhngocsonuit2000github", "web-flow",
-            "Owner", "o@example.com", false, "unsigned", null, null);
-        var (ok3, detail3) = ApprovedRequirementValidator.VerifyPublicationProvenance(
-            cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, unsignedAuthorized, parsed.Approval);
-        Assert.False(ok3);
-        Assert.Contains("signature verification required", detail3, StringComparison.OrdinalIgnoreCase);
+        // Direct push / missing PR -> rejected
+        var directPush = validPr2 with { PullRequestNumber = null, PullRequestMerged = null };
+        Assert.False(ApprovedRequirementValidator.VerifyPublicationProvenance(cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, directPush, parsed).Trusted);
 
-        // Signed + allowlisted -> passes
-        var verified = unsignedAuthorized with { SignatureVerified = true, SignatureReason = "valid" };
-        var (ok4, _) = ApprovedRequirementValidator.VerifyPublicationProvenance(
-            cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, verified, parsed.Approval);
-        Assert.True(ok4);
+        // Fork PR -> rejected
+        var forkPr = validPr2 with { PullRequestHeadRepoId = 999999 };
+        Assert.False(ApprovedRequirementValidator.VerifyPublicationProvenance(cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, forkPr, parsed).Trusted);
+
+        // Wrong numeric actor ID even if string login looks right -> rejected
+        var spoofedActor = validPr2 with { MergedById = 777777 };
+        Assert.False(ApprovedRequirementValidator.VerifyPublicationProvenance(cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, spoofedActor, parsed).Trusted);
+
+        // PR modifying >1 files -> rejected
+        var multiFile = validPr2 with { PullRequestChangedFileCount = 2 };
+        Assert.False(ApprovedRequirementValidator.VerifyPublicationProvenance(cfg, cfg.RepoOwner, cfg.RepoName, cfg.Branch, multiFile, parsed).Trusted);
     }
 
     [Fact]
@@ -134,18 +189,18 @@ public class RequirementContractValidationTests
             await using var db = new FactoryCentralDbContext(opts);
             await db.Database.EnsureCreatedAsync();
 
-            var parsed = ApprovedRequirementValidator.ValidatePayload(ValidExampleJson).Parsed!;
+            var parsed = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes).Parsed!;
             var path = $"requirements/approved/{parsed.ProjectId}/{parsed.RequirementId}/v0001.json";
 
             // Without Jira mapping -> invalid
             var noMap = await ApprovedRequirementValidator.ValidatePolicyAgainstDatabaseAsync(db, parsed, path, default);
             Assert.False(noMap.IsValid);
 
-            // Add Jira mapping -> valid
             db.RequirementJiraMappings.Add(new RequirementJiraMapping
             {
                 ProjectId = parsed.ProjectId,
-                JiraProjectKey = "HWT",
+                JiraProjectKey = "ENT",
+                CreateParentEpic = false,
                 IsActive = true
             });
             await db.SaveChangesAsync();
@@ -178,5 +233,382 @@ public class RequirementContractValidationTests
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             if (File.Exists(dbPath)) File.Delete(dbPath);
         }
+    }
+
+    [Fact]
+    public void JiraProvisioner_BuildPlannedTickets_MatchesEntertainmentThreeFeatureTasks()
+    {
+        var parsed = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes).Parsed!;
+        var req = new IncomingRequirement
+        {
+            RequirementId = parsed.RequirementId,
+            Version = parsed.Version,
+            ProjectId = parsed.ProjectId,
+            GitHubBlobUrl = $"https://github.com/huynhngocsonuit2000github/application-factory-knowledge/blob/66cdeb83ccd7/requirements/approved/entertainment/{parsed.RequirementId}/v0001.json",
+            PublicationPrNumber = 2,
+            MergeCommitSha = "66cdeb83ccd70000000000000000000000000000"
+        };
+        var mapping = new RequirementJiraMapping
+        {
+            ProjectId = "entertainment",
+            JiraProjectKey = "ET",
+            TaskIssueType = "Task",
+            InitialStatus = "To Do",
+            DependencyLinkType = "Blocks",
+            CreateParentEpic = false,
+            IsActive = true
+        };
+
+        var planned = JiraProvisionerService.BuildPlannedTickets(req, parsed, mapping);
+
+        Assert.Equal(3, planned.Length);
+        Assert.Equal("TASK-001", planned[0].TaskId);
+        Assert.Equal("TASK-002", planned[1].TaskId);
+        Assert.Equal("TASK-003", planned[2].TaskId);
+        Assert.All(planned, t =>
+        {
+            Assert.Equal("Task", t.IssueType);
+            Assert.Equal("To Do", t.InitialStatus);
+            Assert.Equal("Blocks", t.DependencyLinkType);
+            Assert.False(t.IsEpic);
+            Assert.NotEmpty(t.TechnicalRequirements);
+            Assert.NotEmpty(t.AcceptanceCriteria);
+            Assert.NotEmpty(t.Tests);
+        });
+        Assert.Equal(JiraProvisionerService.BuildTaskDescription(req, parsed, parsed.Tasks[0]), planned[0].Description);
+        Assert.Empty(planned[0].Dependencies);
+        Assert.Equal(["TASK-002", "TASK-003"], planned[0].BlocksTasks!);
+        Assert.Equal(["TASK-001"], planned[1].Dependencies);
+        Assert.Equal(["TASK-001"], planned[2].Dependencies);
+        Assert.Contains("Blocked by: None", planned[0].Description);
+        Assert.Contains("Blocks: TASK-002, TASK-003", planned[0].Description);
+        Assert.Contains("Blocked by: TASK-001", planned[1].Description);
+        Assert.Contains("Blocked by: TASK-001", planned[2].Description);
+
+        // Product-level OutOfScope constraints must be included; dry-run-only restriction must be excluded
+        Assert.Contains("Other identity providers and account linking", planned[0].Description);
+        Assert.Contains("Public playlist sharing and collaborative playlists", planned[1].Description);
+        Assert.DoesNotContain("during this dry-run", planned[0].Description, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("during this dry-run", planned[1].Description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task DryRunPreview_ReadOnlyEntertainmentValidation_And_TamperedChecks()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"fc-dryrun-{Guid.NewGuid():N}.db");
+        try
+        {
+            var opts = new DbContextOptionsBuilder<FactoryCentralDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+            await using var db = new FactoryCentralDbContext(opts);
+            await db.Database.EnsureCreatedAsync();
+
+            var parsed = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes).Parsed!;
+            var path = $"requirements/approved/{parsed.ProjectId}/{parsed.RequirementId}/v0001.json";
+
+            db.RequirementJiraMappings.Add(new RequirementJiraMapping
+            {
+                ProjectId = "entertainment",
+                JiraProjectKey = "ET",
+                TaskIssueType = "Task",
+                InitialStatus = "To Do",
+                DependencyLinkType = "Blocks",
+                CreateParentEpic = false,
+                IsActive = true,
+                ValidationDetail = "Verified Jira project ET"
+            });
+            await db.SaveChangesAsync();
+
+            var cfg = new RequirementSourceConfig
+            {
+                RepoOwner = "huynhngocsonuit2000github",
+                RepoName = "application-factory-knowledge",
+                ExpectedRepositoryId = 1488766833,
+                Branch = "main",
+                AuthorizedActorIdsJson = "[120291698]",
+                AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]",
+                AllowedProjectIdsJson = "[\"entertainment\"]",
+                RequireMergedPrProvenance = true,
+                RequireCommitSignature = false
+            };
+
+            var provenance = new GitHubCommitProvenance(
+                Found: true,
+                Sha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+                AuthorLogin: "huynhngocsonuit2000github",
+                CommitterLogin: "web-flow",
+                CommitAuthorName: "Son Huynh",
+                CommitAuthorEmail: "hidden@users.noreply.github.com",
+                SignatureVerified: false,
+                SignatureReason: "unsigned",
+                HtmlUrl: null,
+                CommittedAt: "2026-12-11T15:50:00Z",
+                RepositoryId: 1488766833,
+                AuthorId: 120291698,
+                PullRequestNumber: 2,
+                PullRequestMerged: true,
+                PullRequestBaseRef: "main",
+                PullRequestBaseRepoId: 1488766833,
+                PullRequestHeadRepoId: 1488766833,
+                PullRequestUserId: 120291698,
+                PullRequestUserLogin: "huynhngocsonuit2000github",
+                MergedById: 120291698,
+                MergedByLogin: "huynhngocsonuit2000github",
+                MergeCommitSha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+                MergeCommitParentCount: 1,
+                FileBlobSha: "blob123",
+                PullRequestChangedFileCount: 1,
+                PullRequestFileStatus: "added",
+                FileAbsentInMergeParent: true,
+                PullRequestHeadFileBlobSha: "blob123");
+
+            var verifiedAt = 1797012345000L;
+            var preview = await RequirementSyncService.BuildDryRunPreviewAsync(
+                cfg, db, path, RealEntertainmentBytes, RealEntertainmentJson, provenance,
+                pinnedKnowledgeJson: null, snapshotFetchError: null,
+                jiraConn: (true, true, "Connected as Son Huynh", verifiedAt), ct: default);
+
+            Assert.Equal("VALIDATED", preview.OverallState);
+            Assert.True(preview.WillProvision);
+            Assert.Equal(3, preview.PlannedTickets.Length);
+            Assert.Equal(3, preview.DependencyGraph.Length);
+            Assert.True(preview.Provenance.Verified);
+            Assert.Equal(2, preview.Provenance.PullRequestNumber);
+            Assert.True(preview.Jira.JiraConnected);
+            Assert.Equal(verifiedAt, preview.Jira.LastVerifiedAtUtc);
+            Assert.Equal("ET", preview.Jira.JiraProjectKey);
+            Assert.Contains(preview.Checks, c => c.Name == "Canonical SHA-256 Integrity" && c.State == "PASS");
+            Assert.Contains(preview.Checks, c => c.Name == "Task Dependency DAG" && c.State == "PASS");
+            Assert.Contains(preview.Checks, c => c.Name == "Jira Connection & Project Mapping" && c.State == "PASS");
+            Assert.Contains(preview.Checks, c => c.Name == "Pinned Knowledge Snapshot" && c.State == "NOT CHECKED");
+
+            // Dry run must stay strictly read-only with zero persisted incoming requirements
+            Assert.Empty(db.IncomingRequirements.ToList());
+            Assert.Empty(db.RequirementJiraTickets.ToList());
+            Assert.Empty(db.RequirementSyncEvents.ToList());
+
+            // Tampered bytes -> FAIL on SHA-256, NOT CHECKED on skipped DB policy
+            var tampered = RealEntertainmentJson.Replace("Google Login", "Google Hijack");
+            var tamperedPreview = await RequirementSyncService.BuildDryRunPreviewAsync(
+                cfg, db, path, Encoding.UTF8.GetBytes(tampered), tampered, provenance,
+                pinnedKnowledgeJson: null, snapshotFetchError: null,
+                jiraConn: (true, true, "Connected as Son Huynh", verifiedAt), ct: default);
+
+            Assert.Equal("REJECTED", tamperedPreview.OverallState);
+            Assert.False(tamperedPreview.WillProvision);
+            Assert.Empty(tamperedPreview.PlannedTickets);
+            Assert.Contains(tamperedPreview.Checks, c => c.Name == "Canonical SHA-256 Integrity" && c.State == "FAIL");
+            Assert.Contains(tamperedPreview.Checks, c => c.Name == "Database Policy & Supersession" && c.State == "NOT CHECKED");
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task JiraProvisioner_ActualIssueLinkPayload_BlocksDirection()
+    {
+        // 1. Direct payload shape verification for live Jira Cloud Blocks link:
+        // inwardIssue = blocker (ET-1) blocks outwardIssue = blocked target (ET-2)
+        var directJson = JsonSerializer.Serialize(JiraRestClient.BuildIssueLinkPayload("ET-1", "ET-2", "Blocks"));
+        using (var doc = JsonDocument.Parse(directJson))
+        {
+            Assert.Equal("Blocks", doc.RootElement.GetProperty("type").GetProperty("name").GetString());
+            Assert.Equal("ET-1", doc.RootElement.GetProperty("inwardIssue").GetProperty("key").GetString());
+            Assert.Equal("ET-2", doc.RootElement.GetProperty("outwardIssue").GetProperty("key").GetString());
+        }
+
+        // 2. End-to-end ProvisionAsync HTTP capture on Entertainment requirement + Reversed Link Reconciliation
+        var dbPath = Path.Combine(Path.GetTempPath(), $"fc-prov-link-{Guid.NewGuid():N}.db");
+        try
+        {
+            var dbOpts = new DbContextOptionsBuilder<FactoryCentralDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+            await using (var initDb = new FactoryCentralDbContext(dbOpts))
+                await initDb.Database.EnsureCreatedAsync();
+
+            var dbFactory = new TestDbContextFactory(dbOpts);
+            var parsed = ApprovedRequirementValidator.ValidatePayloadBytes(RealEntertainmentBytes).Parsed!;
+            var req = new IncomingRequirement
+            {
+                RequirementId = parsed.RequirementId,
+                Version = parsed.Version,
+                ProjectId = parsed.ProjectId,
+                Title = parsed.Title,
+                PayloadJson = RealEntertainmentJson,
+                PayloadHash = parsed.PayloadHash,
+                GitHubPath = $"requirements/approved/{parsed.ProjectId}/{parsed.RequirementId}/v0001.json",
+                GitHubBlobUrl = $"https://github.com/huynhngocsonuit2000github/application-factory-knowledge/blob/66cdeb83ccd7/requirements/approved/entertainment/{parsed.RequirementId}/v0001.json",
+                PublicationPrNumber = 2,
+                MergeCommitSha = "66cdeb83ccd70000000000000000000000000000",
+                ProvenanceVerified = true,
+                ValidationStatus = RequirementValidationStatus.Valid,
+                ProcessingState = RequirementProcessingState.Validated
+            };
+
+            await using (var db = dbFactory.CreateDbContext())
+            {
+                db.RequirementJiraMappings.Add(new RequirementJiraMapping
+                {
+                    ProjectId = "entertainment",
+                    JiraProjectKey = "ET",
+                    TaskIssueType = "Task",
+                    InitialStatus = "To Do",
+                    DependencyLinkType = "Blocks",
+                    ReadyForAiLabel = "ready-for-ai",
+                    CreateParentEpic = false,
+                    IsActive = true
+                });
+                db.IncomingRequirements.Add(req);
+                await db.SaveChangesAsync();
+            }
+
+            var createdBodies = new List<string>();
+            var linkBodies = new List<string>();
+            var deletedLinkIds = new List<string>();
+            var liveEt1Links = new List<object>();
+            int issueSeq = 0;
+
+            var handler = new CapturingHttpHandler(async (request, ct) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                var body = request.Content is not null ? await request.Content.ReadAsStringAsync(ct) : "";
+
+                if (request.Method == HttpMethod.Get && path.Contains("/rest/api/3/project/ET"))
+                    return JsonResponse(HttpStatusCode.OK, new { key = "ET", name = "Entertainment", issueTypes = new[] { new { name = "Task" }, new { name = "Epic" } } });
+
+                if (request.Method == HttpMethod.Get && path.Contains("/statuses"))
+                    return JsonResponse(HttpStatusCode.OK, new[] { new { statuses = new[] { new { name = "To Do" } } } });
+
+                if (request.Method == HttpMethod.Get && path.Contains("/issueLinkType"))
+                    return JsonResponse(HttpStatusCode.OK, new { issueLinkTypes = new[] { new { name = "Blocks", inward = "is blocked by", outward = "blocks" } } });
+
+                if (request.Method == HttpMethod.Post && path.EndsWith("/rest/api/3/search/jql"))
+                    return JsonResponse(HttpStatusCode.OK, new { issues = Array.Empty<object>() });
+
+                if (request.Method == HttpMethod.Post && path.EndsWith("/rest/api/3/issue"))
+                {
+                    createdBodies.Add(body);
+                    issueSeq++;
+                    var key = $"ET-{issueSeq}";
+                    return JsonResponse(HttpStatusCode.Created, new { id = $"{10000 + issueSeq}", key });
+                }
+
+                if (request.Method == HttpMethod.Get && path.Contains("/rest/api/3/issue/ET-"))
+                {
+                    var key = path.Split('/').Last();
+                    return JsonResponse(HttpStatusCode.OK, new
+                    {
+                        id = "10001",
+                        key,
+                        fields = new
+                        {
+                            summary = "Task",
+                            status = new { name = "To Do" },
+                            issuetype = new { name = "Task" },
+                            labels = Array.Empty<string>(),
+                            issuelinks = key == "ET-1" ? liveEt1Links.ToArray() : Array.Empty<object>()
+                        }
+                    });
+                }
+
+                if (request.Method == HttpMethod.Post && path.EndsWith("/rest/api/3/issueLink"))
+                {
+                    linkBodies.Add(body);
+                    return JsonResponse(HttpStatusCode.Created, new { });
+                }
+
+                if (request.Method == HttpMethod.Delete && path.StartsWith("/rest/api/3/issueLink/"))
+                {
+                    deletedLinkIds.Add(path.Split('/').Last());
+                    return new HttpResponseMessage(HttpStatusCode.NoContent);
+                }
+
+                return JsonResponse(HttpStatusCode.NotFound, new { error = $"Unhandled {request.Method} {path}" });
+            });
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Factory:JiraBaseUrl"] = "https://example.atlassian.net",
+                    ["Factory:JiraEmail"] = "bot@example.com",
+                    ["Factory:JiraApiToken"] = "test-token"
+                })
+                .Build();
+
+            var jiraClient = new JiraRestClient(new HttpClient(handler), config);
+            var provisioner = new JiraProvisionerService(dbFactory, jiraClient);
+            var result = await provisioner.ProvisionAsync(req, parsed, CancellationToken.None);
+
+            Assert.True(result.Success, result.Message);
+            Assert.Equal(3, createdBodies.Count);
+            Assert.Equal(2, linkBodies.Count);
+
+            // Every created issue must stay in non-executable review gate without ready-for-ai
+            Assert.All(createdBodies, b => Assert.DoesNotContain("ready-for-ai", b, StringComparison.OrdinalIgnoreCase));
+
+            // Actual POST /rest/api/3/issueLink payloads: ET-1 (inwardIssue / blocker) blocks ET-2 & ET-3 (outwardIssue / blocked)
+            var parsedLinks = linkBodies.Select(b => JsonDocument.Parse(b)).ToList();
+            Assert.Contains(parsedLinks, d =>
+                d.RootElement.GetProperty("type").GetProperty("name").GetString() == "Blocks" &&
+                d.RootElement.GetProperty("inwardIssue").GetProperty("key").GetString() == "ET-1" &&
+                d.RootElement.GetProperty("outwardIssue").GetProperty("key").GetString() == "ET-2");
+            Assert.Contains(parsedLinks, d =>
+                d.RootElement.GetProperty("type").GetProperty("name").GetString() == "Blocks" &&
+                d.RootElement.GetProperty("inwardIssue").GetProperty("key").GetString() == "ET-1" &&
+                d.RootElement.GetProperty("outwardIssue").GetProperty("key").GetString() == "ET-3");
+            Assert.All(parsedLinks, d => Assert.Equal("ET-1", d.RootElement.GetProperty("inwardIssue").GetProperty("key").GetString()));
+            foreach (var d in parsedLinks) d.Dispose();
+
+            // 3. Reconcile reversed links on an already-Completed requirement WITHOUT creating duplicate tickets
+            createdBodies.Clear();
+            linkBodies.Clear();
+            deletedLinkIds.Clear();
+            liveEt1Links.Add(new { id = "rev-link-2", type = new { name = "Blocks" }, inwardIssue = new { key = "ET-2" } });
+            liveEt1Links.Add(new { id = "rev-link-3", type = new { name = "Blocks" }, inwardIssue = new { key = "ET-3" } });
+
+            var repairResult = await provisioner.ProvisionAsync(req, parsed, CancellationToken.None);
+            Assert.True(repairResult.Success, repairResult.Message);
+            Assert.Empty(createdBodies); // Zero duplicate tickets!
+            Assert.Equal(3, repairResult.AlreadyProvisionedTickets);
+            Assert.Equal(2, repairResult.LinksRepaired);
+            Assert.Contains("rev-link-2", deletedLinkIds);
+            Assert.Contains("rev-link-3", deletedLinkIds);
+            Assert.Equal(2, linkBodies.Count);
+
+            // 4. Repeated sync once live links are already correct -> zero deletes, zero creates!
+            createdBodies.Clear();
+            linkBodies.Clear();
+            deletedLinkIds.Clear();
+            liveEt1Links.Clear();
+            liveEt1Links.Add(new { id = "ok-link-2", type = new { name = "Blocks" }, outwardIssue = new { key = "ET-2" } });
+            liveEt1Links.Add(new { id = "ok-link-3", type = new { name = "Blocks" }, outwardIssue = new { key = "ET-3" } });
+
+            var noopResult = await provisioner.ProvisionAsync(req, parsed, CancellationToken.None);
+            Assert.True(noopResult.Success, noopResult.Message);
+            Assert.Empty(createdBodies);
+            Assert.Empty(deletedLinkIds);
+            Assert.Empty(linkBodies);
+            Assert.Equal(3, noopResult.AlreadyProvisionedTickets);
+            Assert.Equal(0, noopResult.LinksRepaired);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+        }
+    }
+
+    private static HttpResponseMessage JsonResponse(HttpStatusCode status, object body) =>
+        new(status) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
+
+    private sealed class TestDbContextFactory(DbContextOptions<FactoryCentralDbContext> options) : IDbContextFactory<FactoryCentralDbContext>
+    {
+        public FactoryCentralDbContext CreateDbContext() => new(options);
+    }
+
+    private sealed class CapturingHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => fn(request, cancellationToken);
     }
 }

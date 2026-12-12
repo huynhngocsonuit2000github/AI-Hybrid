@@ -115,13 +115,37 @@ public static class ControlCenterEndpoints
             return exec is null ? Results.NotFound() : Results.Ok(exec);
         });
 
-        compat.MapPost("/jobs/execute", (ExecuteJobInput input, ControlCenterStore store, ExecutionOrchestratorService orch) =>
+        compat.MapPost("/jobs/execute", async (ExecuteJobInput input, ControlCenterStore store, ExecutionOrchestratorService orch, IDbContextFactory<FactoryCentralDbContext> dbFactory, CancellationToken ct) =>
         {
             var task = !string.IsNullOrWhiteSpace(input.TaskId) ? store.GetTask(input.TaskId)
                 : !string.IsNullOrWhiteSpace(input.IssueKey) ? store.GetTaskByIssueKey(input.IssueKey)
                 : null;
             if (task is null)
                 return Results.NotFound(new { error = "Task not found for execution." });
+
+            await using var db = await dbFactory.CreateDbContextAsync(ct);
+            var provisioned = await db.RequirementJiraTickets.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.JiraIssueKey == task.Task.IssueKey, ct);
+            if (provisioned is not null)
+            {
+                var mapping = await db.RequirementJiraMappings.AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.ProjectId == provisioned.ProjectId && m.IsActive, ct);
+                var readyLabel = mapping?.ReadyForAiLabel ?? "ready-for-ai";
+                var jiraRow = await db.JiraTasks.AsNoTracking()
+                    .FirstOrDefaultAsync(j => j.IssueKey == task.Task.IssueKey, ct);
+                var hasReadyLabel = HasJiraLabel(jiraRow?.PayloadJson, readyLabel);
+                var depState = await db.JiraDependencyStates.AsNoTracking()
+                    .FirstOrDefaultAsync(d => d.IssueKey == task.Task.IssueKey, ct);
+                var depReadyLabel = HasJiraLabel(depState?.LabelsJson, readyLabel);
+
+                if (!hasReadyLabel && !depReadyLabel)
+                {
+                    return Results.Conflict(new
+                    {
+                        error = $"Manual review gate active: ticket '{task.Task.IssueKey}' (status='{task.Task.JiraStatus}') lacks required '{readyLabel}' label for AI execution."
+                    });
+                }
+            }
 
             var projectKey = task.Task.IssueKey.Split('-')[0];
             var repo = store.GetRepositoryForProject(projectKey);
@@ -456,10 +480,13 @@ public static class ControlCenterEndpoints
             }));
         });
 
-        v2.MapGet("/pool", (ControlCenterStore store) =>
+        v2.MapGet("/pool", async (FactoryCentralDbContext db, ControlCenterStore store, CancellationToken ct) =>
         {
             var pool = store.ListWorkerPoolEntries();
             var assignments = store.GetWorkerProjectAssignments();
+            var managedMap = await db.Workers.AsNoTracking()
+                .Where(w => !w.IsDeleted)
+                .ToDictionaryAsync(w => w.Id, ct);
             var activeExecs = store.ListExecutions(200, 0).Items
                 .Where(e => e.WorkerId.HasValue && e.Status is "Preparing" or "Coding" or "Verifying" or "Delivering")
                 .GroupBy(e => e.WorkerId!.Value)
@@ -470,10 +497,24 @@ public static class ControlCenterEndpoints
                 var ai = store.GetWorkerAi(p.WorkerId);
                 activeExecs.TryGetValue(p.WorkerId, out var activeExec);
                 assignments.TryGetValue(p.WorkerId, out var projIds);
+                managedMap.TryGetValue(p.WorkerId, out var mw);
+                var runtimeState = mw is not null ? mw.RuntimeState.ToString() : "External";
+                var authState = mw is not null
+                    ? mw.AuthState.ToString()
+                    : (ai.Observation?.Authentication ?? "Unknown");
+                var dispatchReady = p.SchedulingEnabled && !p.IsPaused && !p.IsDraining &&
+                                    (mw is null || (mw.RuntimeState == Domain.Workers.RuntimeState.Running &&
+                                                    mw.AuthState == Domain.Workers.AuthState.Authenticated)) &&
+                                    !string.Equals(p.SshStatus, "needs_key", StringComparison.OrdinalIgnoreCase) &&
+                                    !string.Equals(p.SshStatus, "failed", StringComparison.OrdinalIgnoreCase);
+
                 return new
                 {
                     worker = p,
                     projectIds = projIds ?? [],
+                    runtimeState,
+                    authState,
+                    dispatchReady,
                     aiSelection = ai.Selection,
                     aiObservation = ai.Observation,
                     activeExecution = activeExec is null ? null : new { activeExec.ExecutionId, activeExec.IssueKey, activeExec.Status, activeExec.Stage }
@@ -642,5 +683,28 @@ public static class ControlCenterEndpoints
         if (!string.IsNullOrWhiteSpace(repo.ProtectedToken))
             return vaults.RepositoryTokens.UnprotectString(repo.Config.Id, repo.ProtectedToken);
         return null;
+    }
+
+    private static bool HasJiraLabel(string? json, string targetLabel)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                return doc.RootElement.EnumerateArray()
+                    .Any(e => string.Equals(e.GetString(), targetLabel, StringComparison.OrdinalIgnoreCase));
+            }
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("labels", out var lbl) &&
+                lbl.ValueKind == JsonValueKind.Array)
+            {
+                return lbl.EnumerateArray()
+                    .Any(e => string.Equals(e.GetString(), targetLabel, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        catch { }
+        return false;
     }
 }

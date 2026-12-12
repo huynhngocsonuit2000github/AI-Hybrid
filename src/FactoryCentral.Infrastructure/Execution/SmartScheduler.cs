@@ -164,10 +164,18 @@ public sealed class SmartScheduler
                 diagnostics.Add(new(wid, candidate.DisplayName, false, "Worker SSH key missing.", effectivePrio));
                 continue;
             }
-            if (managedWorkers.TryGetValue(wid, out var mw) && mw.RuntimeState != RuntimeState.Running)
+            if (managedWorkers.TryGetValue(wid, out var mw))
             {
-                diagnostics.Add(new(wid, candidate.DisplayName, false, $"Container runtime is '{mw.RuntimeState}' (not Running).", effectivePrio));
-                continue;
+                if (mw.RuntimeState != RuntimeState.Running)
+                {
+                    diagnostics.Add(new(wid, candidate.DisplayName, false, $"Container runtime is '{mw.RuntimeState}' (not Running).", effectivePrio));
+                    continue;
+                }
+                if (mw.AuthState != AuthState.Authenticated)
+                {
+                    diagnostics.Add(new(wid, candidate.DisplayName, false, $"AI authentication is '{mw.AuthState}' (authenticate and verify AI CLI before dispatch).", effectivePrio));
+                    continue;
+                }
             }
             if (_pool.IsWorkerBusy(wid) || busyWorkerIds.Contains(wid))
             {

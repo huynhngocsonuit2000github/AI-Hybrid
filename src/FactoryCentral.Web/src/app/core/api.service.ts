@@ -50,6 +50,14 @@ export class ApiService {
     return firstValueFrom(this.http.put<any>('/api/v2/settings/general', { dispatchPaused }));
   }
 
+  saveJiraSettings(payload: { baseUrl: string; cloudId?: string; email: string; apiToken?: string }) {
+    return firstValueFrom(this.http.put<any>('/api/v2/settings/integrations/jira', payload));
+  }
+
+  testJiraSettings(payload?: { baseUrl?: string; cloudId?: string; email?: string; apiToken?: string }) {
+    return firstValueFrom(this.http.post<{ connected: boolean; displayName?: string; error?: string }>('/api/v2/settings/integrations/jira/test', payload || {}));
+  }
+
   getSystemLogs(limit = 150) {
     return firstValueFrom(this.http.get<{ activity: any[]; intake: any[] }>(`/api/v2/logs?limit=${limit}`));
   }
@@ -65,6 +73,10 @@ export class ApiService {
 
   createWorker(payload: any) {
     return firstValueFrom(this.http.post<any>('/api/v1/workers', payload));
+  }
+
+  patchWorker(id: string, payload: { displayName?: string; cpuLimit?: number; memoryMiB?: number }) {
+    return firstValueFrom(this.http.patch<any>(`/api/v1/workers/${id}`, payload));
   }
 
   startWorker(id: string) {

@@ -444,7 +444,7 @@ public static class WorkerManagerEndpoints
                     {
                         var read = await execSession.Stream.ReadAsync(buf, linkedCts.Token);
                         if (read <= 0) break;
-                        await ws.SendAsync(buf.AsMemory(0, read), WebSocketMessageType.Text, true, linkedCts.Token);
+                        await ws.SendAsync(buf.AsMemory(0, read), WebSocketMessageType.Binary, true, linkedCts.Token);
                     }
                 }
                 catch { }

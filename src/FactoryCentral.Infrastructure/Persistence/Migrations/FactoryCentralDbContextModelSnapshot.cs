@@ -1239,6 +1239,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.Property<int>("AttemptCount")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("BlobSha")
+                        .HasColumnType("TEXT");
+
                     b.Property<long?>("CompletedAtUtc")
                         .HasColumnType("INTEGER");
 
@@ -1257,10 +1260,19 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("KnowledgeCommit")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("");
+
                     b.Property<int>("KnowledgeRevision")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("MergeCommitSha")
                         .HasColumnType("TEXT");
 
                     b.Property<long?>("NextRetryAtUtc")
@@ -1286,6 +1298,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<bool>("ProvenanceVerified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("PublicationPrNumber")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("PublisherIdentity")
@@ -1493,9 +1508,21 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("AllowedProjectIdsJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("ApprovedPathPrefix")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<string>("AuthorizedActorIdsJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[120291698]");
 
                     b.Property<string>("AuthorizedPublishersJson")
                         .IsRequired()
@@ -1507,6 +1534,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid?>("CredentialId")
                         .HasColumnType("TEXT");
+
+                    b.Property<long?>("ExpectedRepositoryId")
+                        .HasColumnType("INTEGER");
 
                     b.Property<bool>("IsEnabled")
                         .HasColumnType("INTEGER");
@@ -1539,6 +1569,11 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
 
                     b.Property<bool>("RequireCommitSignature")
                         .HasColumnType("INTEGER");
+
+                    b.Property<bool>("RequireMergedPrProvenance")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasDefaultValue(true);
 
                     b.Property<long>("UpdatedAtUtc")
                         .HasColumnType("INTEGER");

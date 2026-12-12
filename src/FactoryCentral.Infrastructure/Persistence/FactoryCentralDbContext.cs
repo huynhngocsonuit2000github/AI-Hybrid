@@ -328,6 +328,9 @@ public class FactoryCentralDbContext : DbContext
         {
             entity.ToTable("RequirementSources");
             entity.HasKey(r => r.Id);
+            entity.Property(r => r.AuthorizedActorIdsJson).HasDefaultValue("[120291698]").IsRequired();
+            entity.Property(r => r.AllowedProjectIdsJson).HasDefaultValue("[]").IsRequired();
+            entity.Property(r => r.RequireMergedPrProvenance).HasDefaultValue(true);
             entity.HasIndex(r => new { r.RepoOwner, r.RepoName, r.Branch }).IsUnique();
         });
 
@@ -335,6 +338,7 @@ public class FactoryCentralDbContext : DbContext
         {
             entity.ToTable("IncomingRequirements");
             entity.HasKey(r => r.Id);
+            entity.Property(r => r.KnowledgeCommit).HasDefaultValue("").IsRequired();
             entity.Property(r => r.ValidationStatus).HasConversion<string>().IsRequired();
             entity.Property(r => r.ProcessingState).HasConversion<string>().IsRequired();
             entity.HasIndex(r => new { r.RequirementId, r.Version }).IsUnique();

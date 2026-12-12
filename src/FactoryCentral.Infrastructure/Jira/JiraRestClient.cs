@@ -2,6 +2,10 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using FactoryCentral.Domain.System;
+using FactoryCentral.Infrastructure.Persistence;
+using FactoryCentral.Infrastructure.Security;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 
 namespace FactoryCentral.Infrastructure.Jira;
@@ -15,6 +19,12 @@ public sealed record JiraIssueSummaryDto(
     string? Priority,
     string[] Labels,
     string BrowseUrl);
+
+public sealed record JiraIssueLinkRecord(
+    string LinkId,
+    string LinkTypeName,
+    string? OutwardIssueKey,
+    string? InwardIssueKey);
 
 public sealed record JiraCreateIssueResult(
     bool Success,
@@ -43,22 +53,60 @@ public sealed class JiraConnectionOptions
 
 public sealed class JiraRestClient
 {
+    private const string SettingBaseUrl = "jira:baseUrl";
+    private const string SettingCloudId = "jira:cloudId";
+    private const string SettingEmail = "jira:email";
+    private const string SettingApiToken = "jira:apiTokenProtected";
+    private static readonly Guid JiraTokenVaultId = new("f1c7a000-4a12-4091-9e12-000000000001");
+
     private readonly HttpClient _http;
     private readonly IConfiguration _config;
+    private readonly IDbContextFactory<FactoryCentralDbContext>? _dbFactory;
+    private readonly FactoryVaultRegistry? _vaults;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public JiraRestClient(HttpClient http, IConfiguration config)
+    public JiraRestClient(
+        HttpClient http,
+        IConfiguration config,
+        IDbContextFactory<FactoryCentralDbContext>? dbFactory = null,
+        FactoryVaultRegistry? vaults = null)
     {
         _http = http;
         _config = config;
+        _dbFactory = dbFactory;
+        _vaults = vaults;
     }
 
     public JiraConnectionOptions ResolveOptions(JiraConnectionOptions? overrideOptions = null)
     {
-        var baseUrl = (overrideOptions?.BaseUrl ?? _config["Factory:JiraBaseUrl"] ?? _config["Architect:JiraBaseUrl"] ?? "").Trim().TrimEnd('/');
-        var cloudId = (overrideOptions?.CloudId ?? _config["Factory:JiraCloudId"] ?? _config["Architect:JiraCloudId"] ?? "").Trim();
-        var email = (overrideOptions?.Email ?? _config["Factory:JiraEmail"] ?? _config["Architect:JiraEmail"] ?? "").Trim();
-        var apiToken = (overrideOptions?.ApiToken ?? _config["Factory:JiraApiToken"] ?? _config["Architect:JiraApiToken"] ?? "").Trim();
+        string? dbBaseUrl = null, dbCloudId = null, dbEmail = null, dbToken = null;
+        if (_dbFactory is not null)
+        {
+            try
+            {
+                using var db = _dbFactory.CreateDbContext();
+                var map = db.Settings.AsNoTracking()
+                    .Where(s => s.Key == SettingBaseUrl || s.Key == SettingCloudId || s.Key == SettingEmail || s.Key == SettingApiToken)
+                    .ToDictionary(s => s.Key, s => s.Value);
+                map.TryGetValue(SettingBaseUrl, out dbBaseUrl);
+                map.TryGetValue(SettingCloudId, out dbCloudId);
+                map.TryGetValue(SettingEmail, out dbEmail);
+                if (map.TryGetValue(SettingApiToken, out var protectedTok) &&
+                    !string.IsNullOrWhiteSpace(protectedTok) && _vaults is not null)
+                {
+                    dbToken = _vaults.SystemSecrets.UnprotectString(JiraTokenVaultId, protectedTok);
+                }
+            }
+            catch
+            {
+                // Fall back to configuration if DB is not initialized yet
+            }
+        }
+
+        var baseUrl = (overrideOptions?.BaseUrl ?? (!string.IsNullOrWhiteSpace(dbBaseUrl) ? dbBaseUrl : null) ?? _config["Factory:JiraBaseUrl"] ?? _config["Architect:JiraBaseUrl"] ?? "").Trim().TrimEnd('/');
+        var cloudId = (overrideOptions?.CloudId ?? (!string.IsNullOrWhiteSpace(dbCloudId) ? dbCloudId : null) ?? _config["Factory:JiraCloudId"] ?? _config["Architect:JiraCloudId"] ?? "").Trim();
+        var email = (overrideOptions?.Email ?? (!string.IsNullOrWhiteSpace(dbEmail) ? dbEmail : null) ?? _config["Factory:JiraEmail"] ?? _config["Architect:JiraEmail"] ?? "").Trim();
+        var apiToken = (overrideOptions?.ApiToken ?? (!string.IsNullOrWhiteSpace(dbToken) ? dbToken : null) ?? _config["Factory:JiraApiToken"] ?? _config["Architect:JiraApiToken"] ?? "").Trim();
         return new JiraConnectionOptions
         {
             BaseUrl = baseUrl,
@@ -66,6 +114,37 @@ public sealed class JiraRestClient
             Email = email,
             ApiToken = apiToken
         };
+    }
+
+    public async Task SaveConnectionSettingsAsync(string baseUrl, string? cloudId, string email, string? apiToken, CancellationToken ct = default)
+    {
+        if (_dbFactory is null || _vaults is null)
+            throw new InvalidOperationException("Database vault storage unavailable.");
+
+        await using var db = await _dbFactory.CreateDbContextAsync(ct);
+        await UpsertSettingAsync(db, SettingBaseUrl, baseUrl.Trim().TrimEnd('/'), ct);
+        await UpsertSettingAsync(db, SettingCloudId, (cloudId ?? "").Trim(), ct);
+        await UpsertSettingAsync(db, SettingEmail, email.Trim(), ct);
+        if (!string.IsNullOrWhiteSpace(apiToken))
+        {
+            var protectedToken = _vaults.SystemSecrets.Protect(JiraTokenVaultId, apiToken.Trim());
+            await UpsertSettingAsync(db, SettingApiToken, protectedToken, ct);
+        }
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static async Task UpsertSettingAsync(FactoryCentralDbContext db, string key, string value, CancellationToken ct)
+    {
+        var row = await db.Settings.FirstOrDefaultAsync(s => s.Key == key, ct);
+        if (row is null)
+        {
+            db.Settings.Add(new AppSetting { Key = key, Value = value });
+        }
+        else
+        {
+            row.Value = value;
+            row.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
     }
 
     public static bool IsConfigured(JiraConnectionOptions opts) =>
@@ -317,6 +396,68 @@ public sealed class JiraRestClient
         }
     }
 
+    // In Jira Cloud POST /rest/api/3/issueLink for type "Blocks" (outward="blocks", inward="is blocked by"),
+    // inwardIssue is the blocker (ET-1) and outwardIssue is the blocked target (ET-2/ET-3).
+    public static object BuildIssueLinkPayload(string blockerIssueKey, string blockedIssueKey, string linkType) => new
+    {
+        type = new { name = string.IsNullOrWhiteSpace(linkType) ? "Blocks" : linkType },
+        inwardIssue = new { key = blockerIssueKey },
+        outwardIssue = new { key = blockedIssueKey }
+    };
+
+    public async Task<(bool Exists, List<JiraIssueLinkRecord> Links, string? Error)> GetIssueLinksAsync(
+        string issueKey, JiraConnectionOptions? optsOverride, CancellationToken ct)
+    {
+        var opts = ResolveOptions(optsOverride);
+        if (!IsConfigured(opts))
+            return (false, [], "Jira integration is not configured.");
+        using var req = CreateRequest(opts, HttpMethod.Get,
+            $"/rest/api/3/issue/{Uri.EscapeDataString(issueKey)}?fields=issuelinks");
+        using var resp = await _http.SendAsync(req, ct);
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+            return (false, [], $"Jira issue {issueKey} was not found.");
+        if (!resp.IsSuccessStatusCode)
+            return (false, [], $"Jira returned HTTP {(int)resp.StatusCode} when reading links for {issueKey}.");
+
+        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), default, ct);
+        var list = new List<JiraIssueLinkRecord>();
+        if (doc.RootElement.TryGetProperty("fields", out var fields) &&
+            fields.ValueKind == JsonValueKind.Object &&
+            fields.TryGetProperty("issuelinks", out var linksEl) &&
+            linksEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var link in linksEl.EnumerateArray())
+            {
+                var linkId = link.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                var typeName = link.TryGetProperty("type", out var tEl) && tEl.TryGetProperty("name", out var tnEl)
+                    ? tnEl.GetString() ?? ""
+                    : "";
+                string? outwardKey = link.TryGetProperty("outwardIssue", out var oEl) && oEl.TryGetProperty("key", out var okEl)
+                    ? okEl.GetString()
+                    : null;
+                string? inwardKey = link.TryGetProperty("inwardIssue", out var iEl) && iEl.TryGetProperty("key", out var ikEl)
+                    ? ikEl.GetString()
+                    : null;
+                if (!string.IsNullOrWhiteSpace(linkId))
+                    list.Add(new(linkId, typeName, outwardKey, inwardKey));
+            }
+        }
+        return (true, list, null);
+    }
+
+    public async Task<(bool Success, string? Error)> DeleteIssueLinkAsync(
+        string linkId, JiraConnectionOptions? optsOverride, CancellationToken ct)
+    {
+        var opts = ResolveOptions(optsOverride);
+        if (!IsConfigured(opts))
+            return (false, "Jira integration is not configured.");
+        using var req = CreateRequest(opts, HttpMethod.Delete, $"/rest/api/3/issueLink/{Uri.EscapeDataString(linkId)}");
+        using var resp = await _http.SendAsync(req, ct);
+        if (resp.IsSuccessStatusCode || resp.StatusCode == HttpStatusCode.NoContent) return (true, null);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        return (false, $"Jira issue link delete failed (HTTP {(int)resp.StatusCode}): {body}");
+    }
+
     public async Task<(bool Success, string? Error)> CreateIssueLinkAsync(
         string blockerIssueKey,
         string blockedIssueKey,
@@ -327,12 +468,11 @@ public sealed class JiraRestClient
         var opts = ResolveOptions(optsOverride);
         if (!IsConfigured(opts))
             return (false, "Jira integration is not configured.");
-        using var req = CreateRequest(opts, HttpMethod.Post, "/rest/api/3/issueLink", new
-        {
-            type = new { name = string.IsNullOrWhiteSpace(linkType) ? "Blocks" : linkType },
-            inwardIssue = new { key = blockerIssueKey },
-            outwardIssue = new { key = blockedIssueKey }
-        });
+        using var req = CreateRequest(
+            opts,
+            HttpMethod.Post,
+            "/rest/api/3/issueLink",
+            BuildIssueLinkPayload(blockerIssueKey, blockedIssueKey, linkType));
         using var resp = await _http.SendAsync(req, ct);
         if (resp.IsSuccessStatusCode) return (true, null);
         var body = await resp.Content.ReadAsStringAsync(ct);

@@ -5,7 +5,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../core/api.service';
 import { RealtimeService } from '../../core/realtime.service';
-import { PoolWorkerView, ProjectConfigView, TaskExecutionDto } from '../../core/models';
+import { JiraMappingDto, PoolWorkerView, ProjectConfigView, TaskExecutionDto } from '../../core/models';
 import { DetailDrawerComponent } from '../../shared/detail-drawer.component';
 import { StatusBadgeComponent } from '../../shared/status-badge.component';
 
@@ -48,13 +48,13 @@ type ProjectTab = 'queue' | 'pool' | 'executions' | 'config';
               }
             </select>
           }
-          <button type="button" (click)="verifyGitHub()" class="px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900">Verify GitHub</button>
           @if (project(); as pv) {
             <button type="button" (click)="toggleEnabled()" class="px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900">
               {{ pv.project.isExecutionEnabled ? 'Disable Execution' : 'Enable Execution' }}
             </button>
           }
           <button type="button" (click)="load()" class="px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900">Refresh</button>
+          <button type="button" (click)="deleteProject()" class="px-2.5 py-1.5 rounded border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50">Delete</button>
         </div>
       </div>
 
@@ -203,8 +203,10 @@ type ProjectTab = 'queue' | 'pool' | 'executions' | 'config';
                           <fc-status-badge status="Draining"></fc-status-badge>
                         } @else if (p.worker.isPaused) {
                           <fc-status-badge status="Paused"></fc-status-badge>
+                        } @else if (!p.dispatchReady) {
+                          <fc-status-badge status="Warning" [label]="'Not Ready (' + (p.authState || 'Auth Unknown') + ')'"></fc-status-badge>
                         } @else {
-                          <fc-status-badge status="Ready" label="Eligible"></fc-status-badge>
+                          <fc-status-badge status="Ready" label="Dispatch Ready"></fc-status-badge>
                         }
                       </td>
                       <td class="px-4 py-2.5 font-mono text-[11px]">
@@ -291,67 +293,124 @@ type ProjectTab = 'queue' | 'pool' | 'executions' | 'config';
           </div>
         }
 
-        <!-- TAB: CONFIGURATION -->
+        <!-- TAB: CONFIGURATION & JIRA MAPPING -->
         @if (activeTab() === 'config') {
-          <form (ngSubmit)="saveConfig()" class="p-5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-4 text-xs max-w-2xl">
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block font-medium mb-1">Project Name</label>
-                <input name="n" [(ngModel)]="form.name" required class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-sm">
+            <form (ngSubmit)="saveConfig()" class="p-5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-4">
+              <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500">Repository & Execution Settings</div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">Project Name</label>
+                  <input name="n" [(ngModel)]="form.name" required class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Jira Project Key</label>
+                  <input name="pk" [(ngModel)]="form.projectKey" required class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono uppercase text-xs" />
+                </div>
               </div>
               <div>
-                <label class="block font-medium mb-1">Jira Project Key</label>
-                <input name="pk" [(ngModel)]="form.projectKey" required class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono uppercase" />
+                <label class="block text-xs font-medium mb-1">GitHub URL</label>
+                <input name="url" [(ngModel)]="form.url" required class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-xs" />
               </div>
-            </div>
-            <div>
-              <label class="block font-medium mb-1">GitHub URL</label>
-              <input name="url" [(ngModel)]="form.url" required class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono" />
-            </div>
-            <div class="grid grid-cols-3 gap-3">
-              <div>
-                <label class="block font-medium mb-1">Default Branch</label>
-                <input name="br" [(ngModel)]="form.defaultBranch" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono" />
+              <div class="grid grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">Default Branch</label>
+                  <input name="br" [(ngModel)]="form.defaultBranch" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Preferred Provider</label>
+                  <select name="pp" [(ngModel)]="form.preferredProvider" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs">
+                    <option value="">Any</option>
+                    <option value="agy">agy</option>
+                    <option value="codex">codex</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Max Concurrency</label>
+                  <input name="mc" type="number" min="1" max="16" [(ngModel)]="form.maxConcurrency" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+                </div>
               </div>
-              <div>
-                <label class="block font-medium mb-1">Preferred Provider</label>
-                <select name="pp" [(ngModel)]="form.preferredProvider" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900">
-                  <option value="">Any</option>
-                  <option value="agy">agy</option>
-                  <option value="codex">codex</option>
-                </select>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">GitHub Credential</label>
+                  <select name="cred" [(ngModel)]="form.credentialId" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs">
+                    <option [ngValue]="null">None (public read)</option>
+                    @for (c of credentials(); track c.id) {
+                      <option [value]="c.id">{{ c.name }} ({{ c.username }})</option>
+                    }
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Access Mode</label>
+                  <select name="am" [(ngModel)]="form.accessMode" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs">
+                    <option value="public">public</option>
+                    <option value="authenticated_read">authenticated_read</option>
+                    <option value="authenticated_read_write">authenticated_read_write</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label class="block font-medium mb-1">Max Concurrency</label>
-                <input name="mc" type="number" min="1" max="16" [(ngModel)]="form.maxConcurrency" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent" />
+              <label class="flex items-center gap-2 pt-1 text-xs">
+                <input type="checkbox" name="en" [(ngModel)]="form.isExecutionEnabled" /> Execution Enabled
+              </label>
+              <div class="pt-2 flex justify-end">
+                <button type="submit" class="px-4 py-2 text-xs rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium">Save Project Settings</button>
               </div>
-            </div>
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block font-medium mb-1">GitHub Credential</label>
-                <select name="cred" [(ngModel)]="form.credentialId" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900">
-                  <option [ngValue]="null">None (public read)</option>
-                  @for (c of credentials(); track c.id) {
-                    <option [value]="c.id">{{ c.name }} ({{ c.username }})</option>
-                  }
-                </select>
+            </form>
+
+            <form (ngSubmit)="saveJiraMapping()" class="p-5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-4">
+              <div class="flex items-center justify-between">
+                <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500">Requirement → Jira Mapping</div>
+                @if (jiraMapping()) {
+                  <fc-status-badge [status]="jiraMapping()?.validatedAtUtc ? 'Valid' : 'Pending'" [label]="jiraMapping()?.validationDetail || 'Not validated'"></fc-status-badge>
+                }
               </div>
-              <div>
-                <label class="block font-medium mb-1">Access Mode</label>
-                <select name="am" [(ngModel)]="form.accessMode" class="w-full px-3 py-1.5 rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900">
-                  <option value="public">public</option>
-                  <option value="authenticated_read">authenticated_read</option>
-                  <option value="authenticated_read_write">authenticated_read_write</option>
-                </select>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">Requirement Project ID</label>
+                  <input name="jmpid" [(ngModel)]="mappingForm.projectId" required placeholder="entertainment" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Jira Project Key</label>
+                  <input name="jmjk" [(ngModel)]="mappingForm.jiraProjectKey" required placeholder="ENT" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono uppercase text-xs" />
+                </div>
               </div>
-            </div>
-            <label class="flex items-center gap-2 pt-1">
-              <input type="checkbox" name="en" [(ngModel)]="form.isExecutionEnabled" /> Execution Enabled
-            </label>
-            <div class="pt-2 flex justify-end">
-              <button type="submit" class="px-4 py-1.5 rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium">Save Project Settings</button>
-            </div>
-          </form>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">Feature Issue Type</label>
+                  <input name="jmtt" [(ngModel)]="mappingForm.taskIssueType" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Dependency Link Type</label>
+                  <input name="jmdl" [(ngModel)]="mappingForm.dependencyLinkType" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs" />
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium mb-1">Initial Non-Executable Status</label>
+                  <input name="jmis" [(ngModel)]="mappingForm.initialStatus" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Correlation Field ID (Optional)</label>
+                  <input name="jmcf" [(ngModel)]="mappingForm.correlationFieldId" placeholder="customfield_10042" class="w-full px-3 py-2 rounded border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-xs" />
+                </div>
+              </div>
+              <label class="flex items-center gap-2 text-xs">
+                <input type="checkbox" name="jmcpe" [(ngModel)]="mappingForm.createParentEpic" /> Create Parent Epic per Requirement (unchecked = 1 feature = 1 ticket)
+              </label>
+              @if (jiraMapping(); as jm) {
+                <div class="px-3 py-2 rounded bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-400 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Policy: <code class="text-zinc-900 dark:text-zinc-100">{{ jm.taskIssueType }}</code> {{ jm.createParentEpic ? ('(+ ' + jm.epicIssueType + ')') : '(1 feature = 1 ticket)' }} ·
+                    Gate: Initial <code>{{ jm.initialStatus }}</code> · Excluded <code>{{ jm.readyForAiLabel }}</code>
+                  </span>
+                  <button type="button" (click)="deleteJiraMapping(jm.id)" class="text-rose-600 dark:text-rose-400 hover:underline">Delete Mapping</button>
+                </div>
+              }
+              <div class="pt-2 flex justify-end gap-2">
+                <button type="submit" class="px-4 py-2 text-xs rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium">Save Jira Mapping</button>
+              </div>
+            </form>
+          </div>
         }
       }
 
@@ -400,17 +459,20 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
   readonly queueData = signal<any>(null);
   readonly credentials = signal<any[]>([]);
   readonly selectedExec = signal<TaskExecutionDto | null>(null);
+  readonly jiraMappings = signal<JiraMappingDto[]>([]);
+  readonly jiraMapping = signal<JiraMappingDto | null>(null);
   readonly msg = signal('');
   readonly execSearch = signal('');
   readonly execStatus = signal('');
   assignWorkerId = '';
   form: any = {};
+  mappingForm: any = { projectId: '', jiraProjectKey: '', epicIssueType: 'Epic', taskIssueType: 'Task', dependencyLinkType: 'Blocks', initialStatus: 'To Do', readyForAiLabel: 'ready-for-ai', correlationFieldId: '', createParentEpic: false, isActive: true };
 
   readonly tabs: { id: ProjectTab; label: string }[] = [
     { id: 'executions', label: 'Executions & PRs' },
     { id: 'queue', label: 'Execution Queue' },
     { id: 'pool', label: 'Assigned Workers' },
-    { id: 'config', label: 'Project Settings' }
+    { id: 'config', label: 'Project Settings & Jira Mapping' }
   ];
 
   readonly project = computed(() =>
@@ -488,20 +550,58 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
   }
 
   async load() {
-    const [pr, pl, q, creds] = await Promise.all([
+    const [pr, pl, q, creds, maps] = await Promise.all([
       this.api.listProjects(),
       this.api.listPool(),
       this.api.getQueue(),
-      this.api.listCredentials()
+      this.api.listCredentials(),
+      this.api.listJiraMappings()
     ]);
     this.allProjects.set(pr);
     this.pool.set(pl);
     this.queueData.set(q);
     this.credentials.set(creds);
+    this.jiraMappings.set(maps);
     const current = pr.find(x => x.project.id === this.projectId());
-    if (current) this.form = { ...current.project };
+    if (current) {
+      this.form = { ...current.project };
+      const slug = current.project.name.toLowerCase();
+      const matchedMap = maps.find(m =>
+        m.projectId.toLowerCase() === slug ||
+        m.jiraProjectKey.toUpperCase() === current.project.projectKey.toUpperCase()
+      ) || null;
+      this.jiraMapping.set(matchedMap);
+      this.mappingForm = matchedMap
+        ? { ...matchedMap }
+        : { projectId: slug, jiraProjectKey: current.project.projectKey, epicIssueType: 'Epic', taskIssueType: 'Task', dependencyLinkType: 'Blocks', initialStatus: 'To Do', readyForAiLabel: 'ready-for-ai', correlationFieldId: '', createParentEpic: false, isActive: true };
+    }
     const unpinned = this.unassignedPoolWorkers();
     if (!this.assignWorkerId && unpinned.length > 0) this.assignWorkerId = unpinned[0].worker.workerId;
+  }
+
+  async deleteJiraMapping(id: string) {
+    if (!confirm('Delete Jira provisioning mapping for this project?')) return;
+    await this.api.deleteJiraMapping(id);
+    this.msg.set('Deleted Jira project mapping.');
+    await this.load();
+  }
+
+  async saveJiraMapping() {
+    const currentMap = this.jiraMapping();
+    const saved = await this.api.saveJiraMapping(currentMap?.id || null, this.mappingForm);
+    try {
+      const res = await this.api.validateJiraMapping(saved.id);
+      this.msg.set(`Saved Jira mapping · ${res?.detail || 'validated'}`);
+    } catch (err: any) {
+      this.msg.set(`Saved Jira mapping · Jira verify skipped: ${err?.error?.error || err?.message || 'not configured'}`);
+    }
+    await this.load();
+  }
+
+  async validateJiraMapping(id: string) {
+    const res = await this.api.validateJiraMapping(id);
+    this.msg.set(res.detail);
+    await this.load();
   }
 
   switchProject(id: string) {
@@ -527,10 +627,49 @@ export class ProjectDetailComponent implements OnInit, OnDestroy {
     await this.load();
   }
 
+  async deleteProject() {
+    const pv = this.project();
+    if (!pv) return;
+    if (!confirm(`Delete project '${pv.project.name}' (${pv.project.projectKey || 'no key'}) and all related Jira mappings, executions, queue items, and requirement sync records?`)) return;
+    try {
+      await this.api.deleteProject(this.projectId());
+      this.router.navigate(['/control-center/projects']);
+    } catch (err: any) {
+      this.msg.set(err?.error?.error || err?.message || 'Failed to delete project.');
+    }
+  }
+
   async saveConfig() {
-    await this.api.updateProject(this.projectId(), this.form);
-    this.msg.set('Saved project settings.');
-    await this.load();
+    try {
+      await this.api.updateProject(this.projectId(), this.form);
+      const parts = ['Saved project settings'];
+      const slug = (this.form.name || '').trim().toLowerCase();
+      const jiraKey = (this.form.projectKey || '').trim().toUpperCase();
+
+      if (slug && jiraKey) {
+        try {
+          const currentMap = this.jiraMapping();
+          const payload = { ...this.mappingForm, projectId: this.mappingForm.projectId || slug, jiraProjectKey: jiraKey, isActive: true };
+          const savedMap = await this.api.saveJiraMapping(currentMap?.id || null, payload);
+          const jRes = await this.api.validateJiraMapping(savedMap.id);
+          parts.push(`Jira: ${jRes?.detail || jiraKey}`);
+        } catch (err: any) {
+          parts.push(`Jira: ${err?.error?.error || err?.message || 'verify skipped'}`);
+        }
+      }
+
+      try {
+        const gRes = await this.api.verifyProject(this.projectId());
+        parts.push(`GitHub: ${gRes?.detail || 'verified'}`);
+      } catch (err: any) {
+        parts.push(`GitHub: ${err?.error?.error || err?.message || 'verify failed'}`);
+      }
+
+      this.msg.set(parts.join(' · '));
+      await this.load();
+    } catch (err: any) {
+      this.msg.set(err?.error?.error || err?.message || 'Failed to save project settings.');
+    }
   }
 
   async assignWorkerToProject() {

@@ -172,6 +172,9 @@ export interface PoolWorkerView {
     aiAccountId?: string | null;
   };
   projectIds: string[];
+  runtimeState?: string;
+  authState?: string;
+  dispatchReady?: boolean;
   aiSelection?: { provider: string; model?: string | null; effort?: string | null } | null;
   aiObservation?: {
     provider: string;
@@ -222,7 +225,11 @@ export interface IncomingRequirementDto {
   schemaVersion: string;
   sourceRepository: string;
   sourceCommit: string;
+  knowledgeCommit?: string;
   knowledgeRevision: number;
+  publicationPrNumber?: number | null;
+  mergeCommitSha?: string | null;
+  blobSha?: string | null;
   title: string;
   payloadJson: string;
   payloadHash: string;

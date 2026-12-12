@@ -680,7 +680,21 @@ public partial class WorkerLifecycleService
 
         if (!string.IsNullOrWhiteSpace(request.DisplayName))
         {
-            worker.DisplayName = request.DisplayName;
+            var trimmed = request.DisplayName.Trim();
+            if (trimmed.Length > 80)
+                throw new ArgumentException("Display name must be 80 characters or fewer.");
+            var duplicate = await _dbContext.Workers.AsNoTracking()
+                .AnyAsync(w => !w.IsDeleted && w.Id != workerId && w.DisplayName == trimmed, ct);
+            if (duplicate)
+                throw new InvalidOperationException($"Another active worker is already named '{trimmed}'.");
+
+            worker.DisplayName = trimmed;
+
+            var poolEntry = await _dbContext.WorkerPool.FirstOrDefaultAsync(p => p.WorkerId == workerId, ct);
+            if (poolEntry is not null)
+            {
+                poolEntry.DisplayName = trimmed;
+            }
         }
 
         if (request.CpuLimit.HasValue)

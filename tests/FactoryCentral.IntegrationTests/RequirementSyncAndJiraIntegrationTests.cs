@@ -12,7 +12,8 @@ namespace FactoryCentral.IntegrationTests;
 
 public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebApplicationFactory>
 {
-    private static readonly string ValidExampleJson = File.ReadAllText(@"D:\AI-Hybrid\contracts\requirement.approved.example.json");
+    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\entertainment-req-v1.json");
+    private static readonly string RealEntertainmentJson = Encoding.UTF8.GetString(RealEntertainmentBytes);
     private readonly FactoryWebApplicationFactory _factory;
 
     public RequirementSyncAndJiraIntegrationTests(FactoryWebApplicationFactory factory)
@@ -20,40 +21,59 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
         _factory = factory;
     }
 
-    private static string BuildUniqueRequirement(string reqId, int version, int? supersedesVersion, out string payloadHash)
-    {
-        var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
-        dict["id"] = reqId;
-        dict["version"] = version;
-        dict["supersedesVersion"] = supersedesVersion;
-        var withoutHash = JsonSerializer.Serialize(dict);
-        payloadHash = CanonicalJsonHasher.ComputePayloadHash(withoutHash);
-        dict["payloadHash"] = payloadHash;
-        return JsonSerializer.Serialize(dict);
-    }
+    private static GitHubCommitProvenance CreateValidPrProvenance(int prNumber = 2) => new(
+        Found: true,
+        Sha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+        AuthorLogin: "huynhngocsonuit2000github",
+        CommitterLogin: "web-flow",
+        CommitAuthorName: "Son Huynh",
+        CommitAuthorEmail: "hidden@users.noreply.github.com",
+        SignatureVerified: false,
+        SignatureReason: "unsigned",
+        HtmlUrl: null,
+        CommittedAt: "2026-12-11T15:50:00Z",
+        RepositoryId: 1488766833,
+        AuthorId: 120291698,
+        PullRequestNumber: prNumber,
+        PullRequestMerged: true,
+        PullRequestBaseRef: "main",
+        PullRequestBaseRepoId: 1488766833,
+        PullRequestHeadRepoId: 1488766833,
+        PullRequestUserId: 120291698,
+        PullRequestUserLogin: "huynhngocsonuit2000github",
+        MergedById: 120291698,
+        MergedByLogin: "huynhngocsonuit2000github",
+        MergeCommitSha: "66cdeb83ccd7cbc2fa450662f26afb66aeb2d7eb",
+        MergeCommitParentCount: 1,
+        FileBlobSha: "blob0001",
+        PullRequestChangedFileCount: 1,
+        PullRequestFileStatus: "added",
+        FileAbsentInMergeParent: true,
+        PullRequestHeadFileBlobSha: "blob0001");
 
     [Fact]
-    public async Task Provisioning_CreatesEpicTasksLinks_PreservesManualReviewGate_AndPreventsDuplicates()
+    public async Task RealEntertainmentRequirement_DryRunAndProvisioning_CreatesExactThreeFeatureTicketsAndBlocksLinks_WithManualGate()
     {
         var dbFactory = _factory.Services.GetRequiredService<IDbContextFactory<FactoryCentralDbContext>>();
         var sync = _factory.Services.GetRequiredService<RequirementSyncService>();
-        var projId = $"proj-{Guid.NewGuid():N}"[..12];
+        var projId = "entertainment";
 
-        // Configure Jira mapping with manual review gate
         await sync.UpsertJiraMappingAsync(null, new JiraMappingUpsertInput(
             ProjectId: projId,
-            JiraProjectKey: "HWT",
+            JiraProjectKey: "ENT",
             EpicIssueType: "Epic",
             TaskIssueType: "Task",
             InitialStatus: "To Do",
             DependencyLinkType: "Blocks",
             ReadyForAiStatus: "To Do",
             ReadyForAiLabel: "ready-for-ai",
-            CreateParentEpic: true,
+            CreateParentEpic: false,
             IsActive: true));
 
         int issueSeq = 100;
         var createdPayloads = new List<string>();
+        var createdLinks = new List<(string Inward, string Outward, string Type)>();
+        var storedEnt101Links = new List<object>();
 
         _factory.JiraMock.RecordedRequests.Clear();
         _factory.JiraMock.CustomResponder = async (req, ct) =>
@@ -61,9 +81,9 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
             var path = req.RequestUri!.AbsolutePath;
             var body = req.Content is null ? "" : await req.Content.ReadAsStringAsync(ct);
 
-            if (path.EndsWith("/rest/api/3/project/HWT"))
-                return JsonResp(new { key = "HWT", name = "Hybrid Test", issueTypes = new[] { new { name = "Epic" }, new { name = "Task" } } });
-            if (path.EndsWith("/rest/api/3/project/HWT/statuses"))
+            if (path.EndsWith("/rest/api/3/project/ENT"))
+                return JsonResp(new { key = "ENT", name = "Entertainment", issueTypes = new[] { new { name = "Task" }, new { name = "Story" } } });
+            if (path.EndsWith("/rest/api/3/project/ENT/statuses"))
                 return JsonResp(new[] { new { statuses = new[] { new { name = "To Do" }, new { name = "In Progress" } } } });
             if (path.EndsWith("/rest/api/3/issueLinkType"))
                 return JsonResp(new { issueLinkTypes = new[] { new { name = "Blocks" } } });
@@ -72,65 +92,88 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
             if (path == "/rest/api/3/issue" && req.Method == HttpMethod.Post)
             {
                 createdPayloads.Add(body);
-                var key = $"HWT-{++issueSeq}";
+                var key = $"ENT-{++issueSeq}";
                 return JsonResp(new { id = $"{issueSeq}", key }, HttpStatusCode.Created);
             }
-            if (path.StartsWith("/rest/api/3/issue/HWT-") && req.Method == HttpMethod.Get)
+            if (path.StartsWith("/rest/api/3/issue/ENT-") && req.Method == HttpMethod.Get)
             {
                 var k = path.Split('/').Last();
                 return JsonResp(new
                 {
                     id = "1",
                     key = k,
-                    fields = new { summary = "Task", status = new { name = "To Do" }, issuetype = new { name = "Task" }, labels = new[] { "factory-requirement" } }
+                    fields = new
+                    {
+                        summary = "Feature",
+                        status = new { name = "To Do" },
+                        issuetype = new { name = "Task" },
+                        labels = new[] { "factory-requirement" },
+                        issuelinks = k == "ENT-101" ? storedEnt101Links.ToArray() : Array.Empty<object>()
+                    }
                 });
             }
             if (path == "/rest/api/3/issueLink" && req.Method == HttpMethod.Post)
+            {
+                using var ldoc = JsonDocument.Parse(body);
+                var outward = ldoc.RootElement.GetProperty("outwardIssue").GetProperty("key").GetString()!;
+                var inward = ldoc.RootElement.GetProperty("inwardIssue").GetProperty("key").GetString()!;
+                var type = ldoc.RootElement.GetProperty("type").GetProperty("name").GetString()!;
+                createdLinks.Add((inward, outward, type));
+                if (inward == "ENT-101")
+                    storedEnt101Links.Add(new { id = $"lnk-{storedEnt101Links.Count + 1}", type = new { name = type }, outwardIssue = new { key = outward } });
                 return new HttpResponseMessage(HttpStatusCode.Created);
+            }
 
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
         };
-
-        // Build requirement matching projId
-        var rawDict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
-        var reqId = $"REQ-{Guid.NewGuid():D}";
-        rawDict["id"] = reqId;
-        rawDict["projectId"] = projId;
-        rawDict["payloadHash"] = CanonicalJsonHasher.ComputePayloadHash(JsonSerializer.Serialize(rawDict));
-        var rawJson = JsonSerializer.Serialize(rawDict);
 
         var cfg = new RequirementSourceConfig
         {
             RepoOwner = "huynhngocsonuit2000github",
             RepoName = "application-factory-knowledge",
+            ExpectedRepositoryId = 1488766833,
             Branch = "main",
             AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]",
+            AuthorizedActorIdsJson = "[120291698]",
+            RequireMergedPrProvenance = true,
             RequireCommitSignature = false
         };
-        var provenance = new GitHubCommitProvenance(true, new string('c', 40), "huynhngocsonuit2000github", "web-flow",
-            "Author", "a@example.com", false, null, null, null);
-        var gitHubPath = $"requirements/approved/{projId}/{reqId}/v0001.json";
+        var provenance = CreateValidPrProvenance(2);
+        var gitHubPath = "requirements/approved/entertainment/REQ-8cc6f4a5-ab6e-430e-9535-22a4aef712fb/v0001.json";
 
-        // Dry run validates without touching Jira!
-        var dry = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, rawJson, provenance, validateOnly: true);
-        Assert.True(dry.Validated);
+        // Dry run validates canonical bytes, PR provenance, DAG without touching Jira!
+        var dry = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, RealEntertainmentJson, provenance, validateOnly: true, rawBytes: RealEntertainmentBytes);
+        Assert.True(dry.Validated, dry.Message);
         Assert.False(dry.Provisioned);
         Assert.Empty(createdPayloads);
 
-        // Live sync creates Epic + 2 Tasks (3 POST /issue calls) + 1 dependency link, and NEVER sends ready-for-ai or transitions!
-        var live = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, rawJson, provenance, validateOnly: false);
-        Assert.True(live.Provisioned);
+        // Live sync creates EXACTLY 3 feature tickets (TASK-001, TASK-002, TASK-003) and 2 Blocks links (ENT-101 blocks ENT-102 and ENT-103)
+        var live = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, RealEntertainmentJson, provenance, validateOnly: false, rawBytes: RealEntertainmentBytes);
+        Assert.True(live.Provisioned, live.Message);
         Assert.Equal(RequirementProcessingState.Completed, live.State);
         Assert.Equal(3, createdPayloads.Count);
+        using var firstDoc = JsonDocument.Parse(createdPayloads[0]);
+        var firstFields = firstDoc.RootElement.GetProperty("fields");
+        Assert.Equal("[TASK-001] Google Login & Authentication", firstFields.GetProperty("summary").GetString());
+        var firstDesc = JsonSerializer.Serialize(firstFields.GetProperty("description"));
+        Assert.Contains("Deliverable:", firstDesc);
+        Assert.Contains("Technical Requirements:", firstDesc);
+        Assert.Contains("Acceptance Criteria:", firstDesc);
+        Assert.Contains("Testing Instructions:", firstDesc);
         Assert.All(createdPayloads, p => Assert.DoesNotContain("ready-for-ai", p, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(_factory.JiraMock.RecordedRequests, r => r.Path.Contains("/transitions"));
-        Assert.Contains(_factory.JiraMock.RecordedRequests, r => r.Path == "/rest/api/3/issueLink");
+
+        Assert.Equal(2, createdLinks.Count);
+        Assert.Contains(createdLinks, l => l.Inward == "ENT-101" && l.Outward == "ENT-102" && l.Type == "Blocks");
+        Assert.Contains(createdLinks, l => l.Inward == "ENT-101" && l.Outward == "ENT-103" && l.Type == "Blocks");
 
         // Re-running duplicate requirement creates ZERO additional Jira tickets!
         createdPayloads.Clear();
-        var dup = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, rawJson, provenance, validateOnly: false);
+        createdLinks.Clear();
+        var dup = await sync.ProcessApprovedFileAsync(cfg, gitHubPath, RealEntertainmentJson, provenance, validateOnly: false, rawBytes: RealEntertainmentBytes);
         Assert.Equal(RequirementProcessingState.Completed, dup.State);
         Assert.Empty(createdPayloads);
+        Assert.Empty(createdLinks);
     }
 
     [Fact]
@@ -143,16 +186,26 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
         await sync.UpsertJiraMappingAsync(null, new JiraMappingUpsertInput(
             ProjectId: projId, JiraProjectKey: "AMB", CreateParentEpic: false, IsActive: true));
 
-        var rawDict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
+        var rawDict = JsonSerializer.Deserialize<Dictionary<string, object?>>(RealEntertainmentJson)!;
         var reqId = $"REQ-{Guid.NewGuid():D}";
         rawDict["id"] = reqId;
         rawDict["projectId"] = projId;
-        rawDict["payloadHash"] = CanonicalJsonHasher.ComputePayloadHash(JsonSerializer.Serialize(rawDict));
+        var withoutHash = JsonSerializer.Serialize(rawDict);
+        var hash = CanonicalJsonHasher.ComputePayloadHash(withoutHash);
+        rawDict["payloadHash"] = hash;
+        rawDict["approval"] = new Dictionary<string, object?>
+        {
+            ["method"] = "chatgpt-explicit",
+            ["approvedAt"] = "2026-12-11T15:48:06Z",
+            ["statement"] = CanonicalJsonHasher.BuildApprovalStatement(reqId, 1, hash),
+            ["approvedPayloadHash"] = hash
+        };
         var rawJson = JsonSerializer.Serialize(rawDict);
 
         var expectedCorrTask1 = CanonicalJsonHasher.ComputeCorrelationKey(projId, reqId, 1, "TASK-001");
         int searchCallsForTask1 = 0;
         int createCalls = 0;
+        int seq = 201;
 
         _factory.JiraMock.CustomResponder = async (req, ct) =>
         {
@@ -173,7 +226,6 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
                     searchCallsForTask1++;
                     if (searchCallsForTask1 == 1)
                         return JsonResp(new { issues = Array.Empty<object>() });
-                    // Second search after lost HTTP response finds that Jira actually created AMB-201!
                     return JsonResp(new
                     {
                         issues = new[]
@@ -195,11 +247,15 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
                 createCalls++;
                 if (createCalls == 1)
                     throw new HttpRequestException("Simulated socket reset after Jira created AMB-201");
-                return JsonResp(new { id = "202", key = "AMB-202" }, HttpStatusCode.Created);
+                var key = $"AMB-{++seq}";
+                return JsonResp(new { id = $"{seq}", key }, HttpStatusCode.Created);
             }
 
             if (path.StartsWith("/rest/api/3/issue/"))
-                return JsonResp(new { id = "202", key = "AMB-202", fields = new { summary = "[TASK-002]", status = new { name = "To Do" }, issuetype = new { name = "Task" }, labels = Array.Empty<string>() } });
+            {
+                var k = path.Split('/').Last();
+                return JsonResp(new { id = "2", key = k, fields = new { summary = "Task", status = new { name = "To Do" }, issuetype = new { name = "Task" }, labels = Array.Empty<string>() } });
+            }
             if (path == "/rest/api/3/issueLink")
                 return new HttpResponseMessage(HttpStatusCode.Created);
 
@@ -210,22 +266,25 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
         {
             RepoOwner = "huynhngocsonuit2000github",
             RepoName = "application-factory-knowledge",
+            ExpectedRepositoryId = 1488766833,
             Branch = "main",
-            AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]"
+            AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]",
+            AuthorizedActorIdsJson = "[120291698]",
+            RequireMergedPrProvenance = true
         };
-        var provenance = new GitHubCommitProvenance(true, new string('d', 40), "huynhngocsonuit2000github", "web-flow",
-            "Author", "a@example.com", false, null, null, null);
+        var provenance = CreateValidPrProvenance(2);
 
         var res = await sync.ProcessApprovedFileAsync(cfg, $"requirements/approved/{projId}/{reqId}/v0001.json", rawJson, provenance, validateOnly: false);
-        Assert.True(res.Provisioned);
+        Assert.True(res.Provisioned, res.Message);
         Assert.Equal(RequirementProcessingState.Completed, res.State);
-        Assert.Equal(2, createCalls); // Exactly 1 for TASK-001 (which timed out) + 1 for TASK-002 (never retried TASK-001 create!)
+        Assert.Equal(3, createCalls); // 1 timed out for TASK-001 + 2 created for TASK-002 & TASK-003 (zero duplicate create for TASK-001)
 
         await using var db = await dbFactory.CreateDbContextAsync();
         var tickets = await db.RequirementJiraTickets.Where(t => t.RequirementId == reqId).ToListAsync();
-        Assert.Equal(2, tickets.Count);
+        Assert.Equal(3, tickets.Count);
         Assert.Contains(tickets, t => t.TaskId == "TASK-001" && t.JiraIssueKey == "AMB-201");
         Assert.Contains(tickets, t => t.TaskId == "TASK-002" && t.JiraIssueKey == "AMB-202");
+        Assert.Contains(tickets, t => t.TaskId == "TASK-003" && t.JiraIssueKey == "AMB-203");
     }
 
     [Fact]
@@ -249,21 +308,31 @@ public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebAp
             return Task.FromResult(JsonResp(new { }));
         };
 
-        var rawDict = JsonSerializer.Deserialize<Dictionary<string, object?>>(ValidExampleJson)!;
+        var rawDict = JsonSerializer.Deserialize<Dictionary<string, object?>>(RealEntertainmentJson)!;
         var reqId = $"REQ-{Guid.NewGuid():D}";
         rawDict["id"] = reqId;
         rawDict["projectId"] = projId;
-        rawDict["payloadHash"] = CanonicalJsonHasher.ComputePayloadHash(JsonSerializer.Serialize(rawDict));
+        var hash = CanonicalJsonHasher.ComputePayloadHash(JsonSerializer.Serialize(rawDict));
+        rawDict["payloadHash"] = hash;
+        rawDict["approval"] = new Dictionary<string, object?>
+        {
+            ["method"] = "chatgpt-explicit",
+            ["approvedAt"] = "2026-12-11T15:48:06Z",
+            ["statement"] = CanonicalJsonHasher.BuildApprovalStatement(reqId, 1, hash),
+            ["approvedPayloadHash"] = hash
+        };
 
         var cfg = new RequirementSourceConfig
         {
             RepoOwner = "huynhngocsonuit2000github",
             RepoName = "application-factory-knowledge",
+            ExpectedRepositoryId = 1488766833,
             Branch = "main",
-            AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]"
+            AuthorizedPublishersJson = "[\"huynhngocsonuit2000github\"]",
+            AuthorizedActorIdsJson = "[120291698]",
+            RequireMergedPrProvenance = true
         };
-        var provenance = new GitHubCommitProvenance(true, new string('e', 40), "huynhngocsonuit2000github", "web-flow",
-            "Author", "a@example.com", false, null, null, null);
+        var provenance = CreateValidPrProvenance(2);
 
         var res = await sync.ProcessApprovedFileAsync(cfg, $"requirements/approved/{projId}/{reqId}/v0001.json",
             JsonSerializer.Serialize(rawDict), provenance, validateOnly: false);

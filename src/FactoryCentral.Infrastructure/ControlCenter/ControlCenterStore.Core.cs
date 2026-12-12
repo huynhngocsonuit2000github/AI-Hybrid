@@ -279,8 +279,52 @@ public sealed partial class ControlCenterStore
             using var db = _dbFactory.CreateDbContext();
             var entity = db.Projects.FirstOrDefault(p => p.Id == id);
             if (entity is null) return false;
-            var assigns = db.ProjectWorkerAssignments.Where(a => a.ProjectId == id);
-            db.ProjectWorkerAssignments.RemoveRange(assigns);
+
+            var slug = (entity.Name ?? string.Empty).Trim().ToLowerInvariant();
+            var jiraKey = (entity.JiraProjectKey ?? string.Empty).Trim().ToUpperInvariant();
+            var jiraPrefix = string.IsNullOrEmpty(jiraKey) ? string.Empty : jiraKey + "-";
+
+            db.ProjectWorkerAssignments.RemoveRange(db.ProjectWorkerAssignments.Where(a => a.ProjectId == id));
+            db.AgentRuns.RemoveRange(db.AgentRuns.Where(r => r.RepositoryId == id));
+            db.TaskDeliveries.RemoveRange(db.TaskDeliveries.Where(d => d.RepositoryId == id));
+            db.PrReviews.RemoveRange(db.PrReviews.Where(r => r.RepositoryId == id));
+            db.PrConflicts.RemoveRange(db.PrConflicts.Where(c => c.RepositoryId == id));
+            db.ExecutionChangeSummaries.RemoveRange(db.ExecutionChangeSummaries.Where(s => s.RepositoryId == id));
+
+            var execs = db.TaskExecutions
+                .Where(t => t.RepositoryId == id || (!string.IsNullOrEmpty(entity.Name) && t.RepositoryName == entity.Name))
+                .ToList();
+            var execIds = execs.Select(e => e.ExecutionId).ToHashSet();
+            db.TaskExecutions.RemoveRange(execs);
+
+            if (execIds.Count > 0 || !string.IsNullOrEmpty(jiraPrefix))
+            {
+                var jiraTasks = db.JiraTasks.ToList().Where(j =>
+                    (!string.IsNullOrEmpty(j.LifecycleExecutionId) && execIds.Contains(j.LifecycleExecutionId)) ||
+                    (!string.IsNullOrEmpty(jiraPrefix) && j.IssueKey.StartsWith(jiraPrefix, StringComparison.OrdinalIgnoreCase)));
+                db.JiraTasks.RemoveRange(jiraTasks);
+            }
+
+            if (!string.IsNullOrEmpty(slug) || !string.IsNullOrEmpty(jiraKey))
+            {
+                var mappings = db.RequirementJiraMappings.Where(m =>
+                    (!string.IsNullOrEmpty(slug) && m.ProjectId.ToLower() == slug) ||
+                    (!string.IsNullOrEmpty(jiraKey) && m.JiraProjectKey.ToUpper() == jiraKey));
+                db.RequirementJiraMappings.RemoveRange(mappings);
+            }
+
+            if (!string.IsNullOrEmpty(slug))
+            {
+                db.RequirementJiraTickets.RemoveRange(db.RequirementJiraTickets.Where(t => t.ProjectId.ToLower() == slug));
+                var incoming = db.IncomingRequirements.Where(r => r.ProjectId.ToLower() == slug).ToList();
+                var reqIds = incoming.Select(r => r.RequirementId).Distinct().ToList();
+                if (reqIds.Count > 0)
+                {
+                    db.RequirementSyncEvents.RemoveRange(db.RequirementSyncEvents.Where(ev => reqIds.Contains(ev.RequirementId)));
+                }
+                db.IncomingRequirements.RemoveRange(incoming);
+            }
+
             db.Projects.Remove(entity);
             db.SaveChanges();
             return true;

@@ -183,5 +183,47 @@ public class ApiCompatibilityAndLifecycleTests : IClassFixture<FactoryWebApplica
 
         var templates = await c.GetFromJsonAsync<JsonElement>("/api/v1/templates");
         Assert.True(templates.GetArrayLength() >= 1);
+
+        // 7. Manual Review Gate: Provisioned "To Do" ticket without ready-for-ai label cannot trigger AI execution
+        var gateDbFactory = _factory.Services.GetRequiredService<IDbContextFactory<FactoryCentralDbContext>>();
+        await using (var gateDb = await gateDbFactory.CreateDbContextAsync())
+        {
+            gateDb.RequirementJiraTickets.Add(new FactoryCentral.Domain.Requirements.RequirementJiraTicket
+            {
+                RequirementId = "REQ-8cc6f4a5-ab6e-430e-9535-22a4aef712fb",
+                RequirementVersion = 1,
+                ProjectId = "entertainment",
+                TaskId = "TASK-001",
+                CorrelationKey = "corr-et-900",
+                JiraIssueId = "900900",
+                JiraIssueKey = "ET-900",
+                IssueType = "Task",
+                InitialStatus = "To Do"
+            });
+            await gateDb.SaveChangesAsync();
+        }
+
+        var todoIntake = await c.PostAsJsonAsync("/api/v1/tasks/intake", new
+        {
+            issueId = "900900",
+            issueKey = "ET-900",
+            summary = "[TASK-001] Google Login & Authentication",
+            issueType = "Task",
+            status = "To Do",
+            priority = "Medium",
+            labels = Array.Empty<string>(),
+            jiraUrl = "https://jira.example.com/browse/ET-900",
+            updatedAt = DateTimeOffset.UtcNow
+        });
+        Assert.Equal(HttpStatusCode.OK, todoIntake.StatusCode);
+        var todoTaskId = (await todoIntake.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("taskId").GetString()!;
+
+        var blockedExec = await c.PostAsJsonAsync("/api/v1/jobs/execute", new
+        {
+            taskId = todoTaskId,
+            issueKey = "ET-900",
+            provider = "agy"
+        });
+        Assert.Equal(HttpStatusCode.Conflict, blockedExec.StatusCode);
     }
 }

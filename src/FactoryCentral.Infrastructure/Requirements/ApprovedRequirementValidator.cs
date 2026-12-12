@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,42 +11,45 @@ namespace FactoryCentral.Infrastructure.Requirements;
 
 public sealed record ParsedApprovedTask(
     string Id,
+    string Kind,
     string Title,
     string Description,
-    string[] TechnicalInstructions,
-    string[] ImpactedModules,
+    string Deliverable,
+    string[] Scope,
+    string[] TechnicalRequirements,
+    string[] ModuleIds,
+    string[] DependsOn,
     string[] AcceptanceCriteria,
-    string[] TestingRequirements,
-    string[] DependsOn);
+    string[] Tests);
 
 public sealed record ParsedApprovalMetadata(
-    string ApprovedBy,
+    string Method,
     string ApprovedAt,
-    string Channel,
-    string PublisherLogin,
-    string ApprovalReference,
-    string? Rationale);
+    string Statement,
+    string ApprovedPayloadHash);
 
 public sealed record ParsedApprovedRequirement(
     string SchemaVersion,
     string RequirementId,
     int Version,
-    string Status,
+    int? Supersedes,
     string ProjectId,
+    string SourceRepository,
+    string SourceCommit,
+    string KnowledgeCommit,
+    int KnowledgeRevision,
     string Title,
     string Objective,
     string[] Scope,
     string[] OutOfScope,
-    string SourceRepository,
-    string SourceCommit,
-    int KnowledgeRevision,
     string[] FunctionalRequirements,
     string[] TechnicalRequirements,
     string[] ImpactedModules,
+    string[] NewModules,
     string[] AcceptanceCriteria,
     string[] TestingRequirements,
-    int? SupersedesVersion,
     ParsedApprovedTask[] Tasks,
+    string Status,
     string PayloadHash,
     ParsedApprovalMetadata Approval);
 
@@ -59,7 +63,36 @@ public sealed record ValidationOutcome(
 
 public static partial class ApprovedRequirementValidator
 {
-    public static ValidationOutcome ValidatePayload(string rawJson)
+    public const int MaxApprovedBytes = 2 * 1024 * 1024;
+    public const string ReservedSyntheticSampleId = "REQ-12345678-1234-4234-8234-123456789abc";
+
+    private static readonly HashSet<string> AllowedTaskKinds = new(StringComparer.Ordinal)
+    {
+        "feature", "bugfix", "refactor", "foundation"
+    };
+
+    public static ValidationOutcome ValidatePayloadBytes(byte[] rawBytes)
+    {
+        if (rawBytes is null || rawBytes.Length == 0)
+            return new ValidationOutcome(false, null, ["Requirement JSON payload is empty."]);
+
+        if (rawBytes.Length > MaxApprovedBytes)
+            return new ValidationOutcome(false, null, [$"Approved requirement exceeds 2 MiB limit ({rawBytes.Length} bytes)."]);
+
+        string rawJson;
+        try
+        {
+            rawJson = CanonicalJsonHasher.DecodeStrictUtf8WithoutBom(rawBytes);
+        }
+        catch (Exception ex) when (ex is ArgumentException or DecoderFallbackException)
+        {
+            return new ValidationOutcome(false, null, [ex.Message]);
+        }
+
+        return ValidatePayload(rawJson, requireCanonicalBytes: true);
+    }
+
+    public static ValidationOutcome ValidatePayload(string rawJson, bool requireCanonicalBytes = false)
     {
         var errors = new List<string>();
         if (string.IsNullOrWhiteSpace(rawJson))
@@ -68,10 +101,17 @@ public static partial class ApprovedRequirementValidator
             return new ValidationOutcome(false, null, errors);
         }
 
+        var rawByteLen = Encoding.UTF8.GetByteCount(rawJson);
+        if (rawByteLen > MaxApprovedBytes)
+        {
+            errors.Add($"Approved requirement exceeds 2 MiB limit ({rawByteLen} bytes).");
+            return new ValidationOutcome(false, null, errors);
+        }
+
         JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(rawJson);
+            doc = JsonDocument.Parse(rawJson, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
         }
         catch (JsonException ex)
         {
@@ -88,16 +128,37 @@ public static partial class ApprovedRequirementValidator
                 return new ValidationOutcome(false, null, errors);
             }
 
+            if (requireCanonicalBytes)
+            {
+                try
+                {
+                    var expectedCanonicalFile = CanonicalJsonHasher.CanonicalizeFull(root) + "\n";
+                    if (!string.Equals(rawJson, expectedCanonicalFile, StringComparison.Ordinal))
+                    {
+                        errors.Add("Approved file bytes must be deterministic canonical JSON plus a single trailing LF (no BOM, CRLF, whitespace, or unsorted keys).");
+                    }
+                }
+                catch (ArgumentException ex)
+                {
+                    errors.Add(ex.Message);
+                }
+            }
+
             var allowedTopKeys = new HashSet<string>(StringComparer.Ordinal)
             {
-                "schemaVersion", "id", "version", "status", "projectId", "title", "objective",
-                "scope", "outOfScope", "sourceRepository", "sourceCommit", "knowledgeRevision",
-                "functionalRequirements", "technicalRequirements", "impactedModules",
-                "acceptanceCriteria", "testingRequirements", "supersedesVersion",
-                "tasks", "payloadHash", "approval"
+                "schemaVersion", "id", "version", "supersedes", "projectId",
+                "sourceRepository", "sourceCommit", "knowledgeCommit", "knowledgeRevision",
+                "title", "objective", "scope", "outOfScope",
+                "functionalRequirements", "technicalRequirements",
+                "impactedModules", "newModules",
+                "acceptanceCriteria", "testingRequirements",
+                "tasks", "status", "payloadHash", "approval"
             };
+            var seenTopKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var prop in root.EnumerateObject())
             {
+                if (!seenTopKeys.Add(prop.Name))
+                    errors.Add($"Duplicate top-level key '{prop.Name}'.");
                 if (!allowedTopKeys.Contains(prop.Name))
                     errors.Add($"Unexpected top-level property '{prop.Name}'.");
             }
@@ -107,20 +168,42 @@ public static partial class ApprovedRequirementValidator
                 errors.Add($"Unsupported schemaVersion '{schemaVersion}'. Expected '2.0'.");
 
             var reqId = ReadString(root, "id", required: true, errors);
-            if (reqId is not null && !ReqIdRegex().IsMatch(reqId))
-                errors.Add($"Invalid requirement id '{reqId}'. Expected REQ-<uuid-v4>.");
+            if (reqId is not null)
+            {
+                if (!ReqIdRegex().IsMatch(reqId))
+                    errors.Add($"Invalid requirement id '{reqId}'. Expected REQ-<uuid-v4>.");
+                if (string.Equals(reqId, ReservedSyntheticSampleId, StringComparison.OrdinalIgnoreCase))
+                    errors.Add($"Reserved synthetic sample ID '{ReservedSyntheticSampleId}' cannot be ingested.");
+            }
 
-            var version = ReadInt(root, "version", min: 1, errors);
+            var version = ReadInt(root, "version", min: 1, max: 9999, errors);
 
-            var status = ReadString(root, "status", required: true, errors);
-            if (status is not null && status != "approved")
-                errors.Add($"Requirement status must be 'approved', found '{status}'. Draft requirements are never executable.");
+            int? supersedes = null;
+            if (!root.TryGetProperty("supersedes", out var supEl))
+            {
+                errors.Add("Missing required field 'supersedes' (use null for version 1).");
+            }
+            else if (supEl.ValueKind == JsonValueKind.Null)
+            {
+                if (version is > 1)
+                    errors.Add($"Version {version} must set 'supersedes' to {version.Value - 1}.");
+            }
+            else if (supEl.ValueKind == JsonValueKind.Number && supEl.TryGetInt32(out var sv) && sv is >= 1 and <= 9998)
+            {
+                supersedes = sv;
+                if (version == 1)
+                    errors.Add("Version 1 must set 'supersedes' to null.");
+                else if (version.HasValue && sv != version.Value - 1)
+                    errors.Add($"Version {version} must supersede exactly prior version {version.Value - 1}, found {sv}.");
+            }
+            else
+            {
+                errors.Add("'supersedes' must be integer 1..9998 or null.");
+            }
 
             var projectId = ReadString(root, "projectId", required: true, errors);
-            var title = ReadString(root, "title", required: true, errors);
-            var objective = ReadString(root, "objective", required: true, errors);
-            var scope = ReadStringArray(root, "scope", minItems: 1, errors);
-            var outOfScope = ReadStringArray(root, "outOfScope", minItems: 0, errors);
+            if (projectId is not null && !SlugRegex().IsMatch(projectId))
+                errors.Add($"Invalid projectId '{projectId}'. Expected kebab-case slug.");
 
             var sourceRepo = ReadString(root, "sourceRepository", required: true, errors);
             if (sourceRepo is not null && !RepoSlugRegex().IsMatch(sourceRepo))
@@ -130,53 +213,79 @@ public static partial class ApprovedRequirementValidator
             if (sourceCommit is not null && !CommitShaRegex().IsMatch(sourceCommit))
                 errors.Add($"Invalid sourceCommit '{sourceCommit}'. Expected 40-char lowercase SHA-1.");
 
-            var knowledgeRevision = ReadInt(root, "knowledgeRevision", min: 1, errors);
+            var knowledgeCommit = ReadString(root, "knowledgeCommit", required: true, errors);
+            if (knowledgeCommit is not null && !CommitShaRegex().IsMatch(knowledgeCommit))
+                errors.Add($"Invalid knowledgeCommit '{knowledgeCommit}'. Expected 40-char lowercase SHA-1.");
+
+            var knowledgeRevision = ReadInt(root, "knowledgeRevision", min: 1, max: int.MaxValue, errors);
+
+            var title = ReadString(root, "title", required: true, errors);
+            var objective = ReadString(root, "objective", required: true, errors);
+            var scope = ReadStringArray(root, "scope", minItems: 1, errors);
+            var outOfScope = ReadStringArray(root, "outOfScope", minItems: 1, errors);
             var funcReqs = ReadStringArray(root, "functionalRequirements", minItems: 1, errors);
             var techReqs = ReadStringArray(root, "technicalRequirements", minItems: 1, errors);
-            var impactedModules = ReadStringArray(root, "impactedModules", minItems: 1, errors);
+            var impactedModules = ReadStringArray(root, "impactedModules", minItems: 1, errors, unique: true, pattern: SlugRegex());
+            var newModules = ReadStringArray(root, "newModules", minItems: 0, errors, unique: true, pattern: SlugRegex());
             var acceptanceCriteria = ReadStringArray(root, "acceptanceCriteria", minItems: 1, errors);
             var testingReqs = ReadStringArray(root, "testingRequirements", minItems: 1, errors);
 
-            int? supersedesVersion = null;
-            if (!root.TryGetProperty("supersedesVersion", out var supEl))
+            var impactedSet = new HashSet<string>(impactedModules, StringComparer.Ordinal);
+            foreach (var nm in newModules)
             {
-                errors.Add("Missing required field 'supersedesVersion' (use null for version 1).");
+                if (!impactedSet.Contains(nm))
+                    errors.Add($"Declared newModule '{nm}' must also appear in root impactedModules.");
             }
-            else if (supEl.ValueKind == JsonValueKind.Null)
-            {
-                if (version is > 1)
-                    errors.Add($"Version {version} must specify 'supersedesVersion' (< {version}).");
-            }
-            else if (supEl.ValueKind == JsonValueKind.Number && supEl.TryGetInt32(out var sv) && sv >= 1)
-            {
-                supersedesVersion = sv;
-                if (version == 1)
-                    errors.Add("Version 1 must set 'supersedesVersion' to null.");
-                else if (version.HasValue && sv >= version.Value)
-                    errors.Add($"'supersedesVersion' ({sv}) must be less than 'version' ({version}).");
-            }
-            else
-            {
-                errors.Add("'supersedesVersion' must be a positive integer or null.");
-            }
+
+            var status = ReadString(root, "status", required: true, errors);
+            if (status is not null && status != "approved")
+                errors.Add($"Requirement status must be 'approved', found '{status}'. Draft requirements cannot execute.");
 
             var payloadHash = ReadString(root, "payloadHash", required: true, errors);
             if (payloadHash is not null && !Sha256Regex().IsMatch(payloadHash))
                 errors.Add("Invalid 'payloadHash'. Expected 64 lowercase hex characters.");
 
             var approval = ReadApproval(root, errors);
-            var tasks = ReadTasks(root, impactedModules, errors);
+            var tasks = ReadTasks(root, impactedSet, errors);
+
+            // Check that every root impactedModule is assigned to at least one task
+            var usedByTasks = tasks.SelectMany(t => t.ModuleIds).ToHashSet(StringComparer.Ordinal);
+            foreach (var im in impactedModules)
+            {
+                if (!usedByTasks.Contains(im))
+                    errors.Add($"Impacted module '{im}' is not assigned to any task's moduleIds.");
+            }
 
             if (payloadHash is not null)
             {
-                var computedHash = CanonicalJsonHasher.ComputePayloadHash(root);
-                if (!string.Equals(computedHash, payloadHash, StringComparison.Ordinal))
-                    errors.Add($"Payload integrity check failed: expected SHA-256 '{computedHash}', payloadHash was '{payloadHash}'.");
+                try
+                {
+                    var computedHash = CanonicalJsonHasher.ComputePayloadHash(root);
+                    if (!string.Equals(computedHash, payloadHash, StringComparison.Ordinal))
+                        errors.Add($"Payload integrity check failed: expected SHA-256 '{computedHash}', payloadHash was '{payloadHash}'.");
+
+                    if (approval is not null)
+                    {
+                        if (!string.Equals(approval.ApprovedPayloadHash, payloadHash, StringComparison.Ordinal))
+                            errors.Add($"approval.approvedPayloadHash '{approval.ApprovedPayloadHash}' does not match payloadHash '{payloadHash}'.");
+
+                        if (reqId is not null && version.HasValue)
+                        {
+                            var expectedStmt = CanonicalJsonHasher.BuildApprovalStatement(reqId, version.Value, computedHash);
+                            if (!string.Equals(approval.Statement, expectedStmt, StringComparison.Ordinal))
+                                errors.Add($"approval.statement must equal '{expectedStmt}'.");
+                        }
+                    }
+                }
+                catch (ArgumentException ex)
+                {
+                    errors.Add($"Canonical JSON serialization error: {ex.Message}");
+                }
             }
 
             if (errors.Count > 0 || schemaVersion is null || reqId is null || !version.HasValue || status is null ||
                 projectId is null || title is null || objective is null || sourceRepo is null || sourceCommit is null ||
-                !knowledgeRevision.HasValue || payloadHash is null || approval is null)
+                knowledgeCommit is null || !knowledgeRevision.HasValue || payloadHash is null || approval is null)
             {
                 return new ValidationOutcome(false, null, errors);
             }
@@ -185,27 +294,104 @@ public static partial class ApprovedRequirementValidator
                 schemaVersion,
                 reqId,
                 version.Value,
-                status,
+                supersedes,
                 projectId,
+                sourceRepo,
+                sourceCommit,
+                knowledgeCommit,
+                knowledgeRevision.Value,
                 title,
                 objective,
                 scope,
                 outOfScope,
-                sourceRepo,
-                sourceCommit,
-                knowledgeRevision.Value,
                 funcReqs,
                 techReqs,
                 impactedModules,
+                newModules,
                 acceptanceCriteria,
                 testingReqs,
-                supersedesVersion,
                 tasks,
+                status,
                 payloadHash,
                 approval);
 
             return new ValidationOutcome(true, parsed, errors);
         }
+    }
+
+    public static IReadOnlyList<string> VerifyPinnedKnowledgeSnapshot(ParsedApprovedRequirement parsed, string snapshotJson)
+    {
+        var errors = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(snapshotJson);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("revision", out var revEl) || !revEl.TryGetInt32(out var rev) || rev != parsed.KnowledgeRevision)
+            {
+                errors.Add($"Knowledge snapshot revision mismatch at commit {parsed.KnowledgeCommit}: requirement claims {parsed.KnowledgeRevision}.");
+            }
+
+            if (!root.TryGetProperty("projects", out var projectsEl) || projectsEl.ValueKind != JsonValueKind.Array)
+            {
+                errors.Add("Knowledge snapshot missing 'projects' array.");
+                return errors;
+            }
+
+            JsonElement? projMatch = null;
+            foreach (var p in projectsEl.EnumerateArray())
+            {
+                if (p.TryGetProperty("projectId", out var pidEl) && string.Equals(pidEl.GetString(), parsed.ProjectId, StringComparison.Ordinal))
+                {
+                    projMatch = p;
+                    break;
+                }
+            }
+
+            if (projMatch is null)
+            {
+                errors.Add($"Project '{parsed.ProjectId}' not found in pinned knowledge snapshot at commit {parsed.KnowledgeCommit}.");
+                return errors;
+            }
+
+            var pVal = projMatch.Value;
+            if (pVal.TryGetProperty("source", out var srcObj) && srcObj.ValueKind == JsonValueKind.Object)
+            {
+                var snapRepo = srcObj.TryGetProperty("repository", out var rEl) ? rEl.GetString() : null;
+                var snapCommit = srcObj.TryGetProperty("commit", out var cEl) ? cEl.GetString() : null;
+                if (!string.Equals(snapRepo, parsed.SourceRepository, StringComparison.Ordinal) ||
+                    !string.Equals(snapCommit, parsed.SourceCommit, StringComparison.Ordinal))
+                {
+                    errors.Add($"Source pin mismatch: knowledge snapshot pins '{snapRepo}@{snapCommit}', requirement pins '{parsed.SourceRepository}@{parsed.SourceCommit}'.");
+                }
+            }
+
+            var knownModules = new HashSet<string>(StringComparer.Ordinal);
+            if (pVal.TryGetProperty("moduleRecords", out var modEl) && modEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in modEl.EnumerateArray())
+                {
+                    if (m.TryGetProperty("id", out var idEl) && idEl.GetString() is { Length: > 0 } mid)
+                        knownModules.Add(mid);
+                }
+            }
+
+            var newSet = new HashSet<string>(parsed.NewModules, StringComparer.Ordinal);
+            foreach (var nm in parsed.NewModules)
+            {
+                if (knownModules.Contains(nm))
+                    errors.Add($"Declared newModule '{nm}' already exists in pinned knowledge snapshot.");
+            }
+            foreach (var im in parsed.ImpactedModules)
+            {
+                if (!knownModules.Contains(im) && !newSet.Contains(im))
+                    errors.Add($"Impacted module '{im}' is neither in pinned knowledge snapshot nor declared in newModules.");
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+            errors.Add($"Invalid knowledge snapshot JSON: {ex.Message}");
+        }
+        return errors;
     }
 
     public static (bool Trusted, string Detail) VerifyPublicationProvenance(
@@ -214,7 +400,7 @@ public static partial class ApprovedRequirementValidator
         string repoName,
         string branch,
         GitHubCommitProvenance provenance,
-        ParsedApprovalMetadata? approval)
+        ParsedApprovedRequirement? parsed = null)
     {
         if (!string.Equals(repoOwner, source.RepoOwner, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(repoName, source.RepoName, StringComparison.OrdinalIgnoreCase))
@@ -227,42 +413,110 @@ public static partial class ApprovedRequirementValidator
             return (false, $"Branch '{branch}' is not allowlisted (expected '{source.Branch}').");
         }
 
+        if (source.ExpectedRepositoryId.HasValue)
+        {
+            if (!provenance.RepositoryId.HasValue || provenance.RepositoryId.Value != source.ExpectedRepositoryId.Value)
+                return (false, $"Fail-closed: GitHub repository numeric ID {provenance.RepositoryId?.ToString() ?? "missing"} does not match pinned ExpectedRepositoryId {source.ExpectedRepositoryId.Value}.");
+        }
+
         if (!provenance.Found || string.IsNullOrWhiteSpace(provenance.Sha))
         {
             return (false, $"Commit provenance unavailable: {provenance.Error ?? "no commit history returned from GitHub"}.");
         }
 
-        string[] allowlistedPublishers;
-        try
+        if (!string.IsNullOrWhiteSpace(provenance.Error))
         {
-            allowlistedPublishers = JsonSerializer.Deserialize<string[]>(source.AuthorizedPublishersJson) ?? [];
-        }
-        catch
-        {
-            allowlistedPublishers = [];
+            return (false, $"Fail-closed provenance error: {provenance.Error}");
         }
 
-        if (allowlistedPublishers.Length == 0)
+        // Project allowlist policy when explicitly configured
+        if (parsed is not null)
         {
-            return (false, "Fail-closed: AuthorizedPublishers allowlist is empty.");
+            var allowedProjects = ParseStringArray(source.AllowedProjectIdsJson);
+            if (allowedProjects.Length > 0 &&
+                !allowedProjects.Any(p => string.Equals(p, parsed.ProjectId, StringComparison.Ordinal)))
+            {
+                return (false, $"Project '{parsed.ProjectId}' is not in the Trusted Publication Policy allowed projects list.");
+            }
         }
 
-        var actor = provenance.AuthorLogin;
-        if (string.IsNullOrWhiteSpace(actor))
+        var allowlistedPublishers = ParseStringArray(source.AuthorizedPublishersJson);
+        var allowlistedActorIds = ParseLongArray(source.AuthorizedActorIdsJson);
+        if (allowlistedPublishers.Length == 0 && allowlistedActorIds.Length == 0)
         {
-            return (false, "Fail-closed: GitHub commit does not carry an authenticated GitHub account login (unattributed git author/email strings are rejected).");
+            return (false, "Fail-closed: Both AuthorizedPublishers and AuthorizedActorIds allowlists are empty.");
         }
 
-        var isAuthorized = allowlistedPublishers.Any(a => string.Equals(a.Trim(), actor.Trim(), StringComparison.OrdinalIgnoreCase));
-        if (!isAuthorized)
+        if (source.RequireMergedPrProvenance)
         {
-            return (false, $"Publisher GitHub identity '{actor}' is not in the authorized publishers allowlist.");
-        }
+            if (!provenance.PullRequestNumber.HasValue || provenance.PullRequestMerged != true)
+                return (false, "Fail-closed: Direct push or unmerged commit rejected — approved files must arrive via a merged Pull Request.");
 
-        if (approval is not null &&
-            !string.Equals(approval.PublisherLogin.Trim(), actor.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(provenance.PullRequestBaseRef, source.Branch, StringComparison.Ordinal))
+                return (false, $"PR #{provenance.PullRequestNumber} targeted base '{provenance.PullRequestBaseRef}', expected '{source.Branch}'.");
+
+            if (!provenance.PullRequestBaseRepoId.HasValue || !provenance.PullRequestHeadRepoId.HasValue ||
+                provenance.PullRequestHeadRepoId.Value != provenance.PullRequestBaseRepoId.Value)
+                return (false, $"PR #{provenance.PullRequestNumber} rejected: fork or missing repository ID evidence (head={provenance.PullRequestHeadRepoId}, base={provenance.PullRequestBaseRepoId}).");
+
+            if (source.ExpectedRepositoryId.HasValue && provenance.PullRequestBaseRepoId.Value != source.ExpectedRepositoryId.Value)
+                return (false, $"PR #{provenance.PullRequestNumber} base repo ID {provenance.PullRequestBaseRepoId} mismatch.");
+
+            if (!string.Equals(provenance.MergeCommitSha, provenance.Sha, StringComparison.OrdinalIgnoreCase))
+                return (false, $"PR #{provenance.PullRequestNumber} merge_commit_sha '{provenance.MergeCommitSha}' does not match commit '{provenance.Sha}'.");
+
+            if (provenance.MergeCommitParentCount is > 1)
+                return (false, $"PR #{provenance.PullRequestNumber} merge commit must be a single-parent squash commit (found {provenance.MergeCommitParentCount} parents).");
+
+            if (provenance.FileAbsentInMergeParent == false)
+                return (false, $"Append-only violation: requirement file already existed in merge parent commit of PR #{provenance.PullRequestNumber}.");
+
+            if (provenance.PullRequestChangedFileCount != 1 ||
+                !string.Equals(provenance.PullRequestFileStatus, "added", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"PR #{provenance.PullRequestNumber} must add exactly 1 approved file (found {provenance.PullRequestChangedFileCount} file(s), status='{provenance.PullRequestFileStatus}').");
+            }
+
+            if (!string.IsNullOrWhiteSpace(provenance.PullRequestHeadFileBlobSha) &&
+                !string.IsNullOrWhiteSpace(provenance.FileBlobSha) &&
+                !string.Equals(provenance.PullRequestHeadFileBlobSha, provenance.FileBlobSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"Blob mismatch between PR #{provenance.PullRequestNumber} file and current branch blob.");
+            }
+
+            if (!provenance.PullRequestUserId.HasValue || !provenance.MergedById.HasValue)
+                return (false, $"PR #{provenance.PullRequestNumber} missing authenticated numeric actor ID evidence (creator={provenance.PullRequestUserId}, mergedBy={provenance.MergedById}).");
+
+            if (allowlistedActorIds.Length > 0)
+            {
+                if (!allowlistedActorIds.Contains(provenance.PullRequestUserId.Value))
+                    return (false, $"PR #{provenance.PullRequestNumber} creator account ID {provenance.PullRequestUserId.Value} ({provenance.PullRequestUserLogin}) is not allowlisted.");
+                if (!allowlistedActorIds.Contains(provenance.MergedById.Value))
+                    return (false, $"PR #{provenance.PullRequestNumber} merge actor account ID {provenance.MergedById.Value} ({provenance.MergedByLogin}) is not allowlisted.");
+            }
+
+            if (allowlistedPublishers.Length > 0)
+            {
+                if (string.IsNullOrWhiteSpace(provenance.PullRequestUserLogin) ||
+                    !allowlistedPublishers.Any(a => string.Equals(a, provenance.PullRequestUserLogin, StringComparison.OrdinalIgnoreCase)))
+                    return (false, $"PR #{provenance.PullRequestNumber} creator '{provenance.PullRequestUserLogin}' is not in AuthorizedPublishers.");
+                if (string.IsNullOrWhiteSpace(provenance.MergedByLogin) ||
+                    !allowlistedPublishers.Any(a => string.Equals(a, provenance.MergedByLogin, StringComparison.OrdinalIgnoreCase)))
+                    return (false, $"PR #{provenance.PullRequestNumber} merged_by '{provenance.MergedByLogin}' is not in AuthorizedPublishers.");
+            }
+        }
+        else
         {
-            return (false, $"Approval publisherLogin '{approval.PublisherLogin}' does not match verified GitHub commit author '{actor}'.");
+            var actor = provenance.AuthorLogin;
+            if (string.IsNullOrWhiteSpace(actor))
+                return (false, "Fail-closed: GitHub commit does not carry an authenticated GitHub account login.");
+
+            if (allowlistedPublishers.Length > 0 &&
+                !allowlistedPublishers.Any(a => string.Equals(a, actor.Trim(), StringComparison.OrdinalIgnoreCase)))
+                return (false, $"Publisher GitHub identity '{actor}' is not in the authorized publishers allowlist.");
+
+            if (allowlistedActorIds.Length > 0 && provenance.AuthorId.HasValue && !allowlistedActorIds.Contains(provenance.AuthorId.Value))
+                return (false, $"Publisher GitHub numeric ID {provenance.AuthorId.Value} is not in AuthorizedActorIds.");
         }
 
         if (source.RequireCommitSignature && !provenance.SignatureVerified)
@@ -270,11 +524,10 @@ public static partial class ApprovedRequirementValidator
             return (false, $"Commit signature verification required by policy, but GitHub verification is false (reason: {provenance.SignatureReason ?? "unsigned"}).");
         }
 
-        var sigText = provenance.SignatureVerified
-            ? $"commit-signed ({provenance.SignatureReason})"
-            : "authenticated GitHub commit actor verified (unsigned commit)";
-
-        return (true, $"Authorized publisher '{actor}' at commit {provenance.Sha[..Math.Min(12, provenance.Sha.Length)]} ({sigText}).");
+        var prText = provenance.PullRequestNumber.HasValue
+            ? $"PR #{provenance.PullRequestNumber} merged by {provenance.MergedByLogin} (id={provenance.MergedById})"
+            : $"commit actor {provenance.AuthorLogin}";
+        return (true, $"Verified {prText} at commit {provenance.Sha[..Math.Min(12, provenance.Sha.Length)]}.");
     }
 
     public static async Task<ValidationOutcome> ValidatePolicyAgainstDatabaseAsync(
@@ -284,17 +537,18 @@ public static partial class ApprovedRequirementValidator
         CancellationToken ct)
     {
         var errors = new List<string>();
-        var expectedPrefix = $"{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json";
-        if (!path.EndsWith(expectedPrefix, StringComparison.Ordinal))
+        var expectedPath = $"requirements/approved/{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json";
+        if (!string.Equals(path, expectedPath, StringComparison.Ordinal) &&
+            !path.EndsWith($"{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json", StringComparison.Ordinal))
         {
-            errors.Add($"Requirement path '{path}' must match canonical location '.../{expectedPrefix}'.");
+            errors.Add($"Requirement path '{path}' must match canonical location '{expectedPath}'.");
         }
 
         var mapping = await db.RequirementJiraMappings.AsNoTracking()
             .FirstOrDefaultAsync(m => m.ProjectId == parsed.ProjectId && m.IsActive, ct);
         if (mapping is null)
         {
-            errors.Add($"No active Jira mapping exists for projectId '{parsed.ProjectId}'.");
+            errors.Add($"No active Jira mapping exists for projectId '{parsed.ProjectId}'. Configure Jira mapping inside Control Center -> Projects first.");
         }
 
         var existingSame = await db.IncomingRequirements.AsNoTracking()
@@ -303,13 +557,21 @@ public static partial class ApprovedRequirementValidator
         {
             if (existingSame.PayloadHash != parsed.PayloadHash)
             {
-                errors.Add($"Immutable violation: {parsed.RequirementId} v{parsed.Version} already exists with different payloadHash '{existingSame.PayloadHash}'. Bump version instead of modifying an approved version.");
+                errors.Add($"Immutable violation: {parsed.RequirementId} v{parsed.Version} already exists with different payloadHash '{existingSame.PayloadHash}'.");
                 return new ValidationOutcome(false, parsed, errors, IsStaleOrSuperseded: true);
             }
             if (existingSame.ProcessingState == RequirementProcessingState.Completed)
             {
                 return new ValidationOutcome(true, parsed, [], IsDuplicate: true);
             }
+        }
+
+        var anyOtherProject = await db.IncomingRequirements.AsNoTracking()
+            .FirstOrDefaultAsync(r => r.RequirementId == parsed.RequirementId && r.ProjectId != parsed.ProjectId, ct);
+        if (anyOtherProject is not null)
+        {
+            errors.Add($"Requirement ID '{parsed.RequirementId}' already belongs to project '{anyOtherProject.ProjectId}' and cannot be reused by '{parsed.ProjectId}'.");
+            return new ValidationOutcome(false, parsed, errors, IsStaleOrSuperseded: true);
         }
 
         var newer = await db.IncomingRequirements.AsNoTracking()
@@ -322,13 +584,14 @@ public static partial class ApprovedRequirementValidator
             return new ValidationOutcome(false, parsed, errors, IsStaleOrSuperseded: true);
         }
 
-        if (parsed.Version > 1 && parsed.SupersedesVersion.HasValue)
+        if (parsed.Version > 1)
         {
             var prior = await db.IncomingRequirements.AsNoTracking()
-                .FirstOrDefaultAsync(r => r.RequirementId == parsed.RequirementId && r.Version == parsed.SupersedesVersion.Value, ct);
-            if (prior is not null && prior.ProjectId != parsed.ProjectId)
+                .FirstOrDefaultAsync(r => r.RequirementId == parsed.RequirementId && r.Version == parsed.Version - 1, ct);
+            if (prior is null)
             {
-                errors.Add($"Cross-project supersession rejected: v{prior.Version} belonged to '{prior.ProjectId}', v{parsed.Version} claims '{parsed.ProjectId}'.");
+                errors.Add($"Missing predecessor version v{parsed.Version - 1} for '{parsed.RequirementId}'.");
+                return new ValidationOutcome(false, parsed, errors, IsStaleOrSuperseded: true);
             }
         }
 
@@ -345,30 +608,43 @@ public static partial class ApprovedRequirementValidator
 
         var allowed = new HashSet<string>(StringComparer.Ordinal)
         {
-            "approvedBy", "approvedAt", "channel", "publisherLogin", "approvalReference", "rationale"
+            "method", "approvedAt", "statement", "approvedPayloadHash"
         };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var prop in appEl.EnumerateObject())
         {
+            if (!seen.Add(prop.Name))
+                errors.Add($"Duplicate approval key '{prop.Name}'.");
             if (!allowed.Contains(prop.Name))
                 errors.Add($"Unexpected approval field '{prop.Name}'.");
         }
 
-        var approvedBy = ReadString(appEl, "approvedBy", true, errors);
-        var approvedAt = ReadString(appEl, "approvedAt", true, errors);
-        if (approvedAt is not null && !DateTimeOffset.TryParse(approvedAt, out _))
-            errors.Add($"approval.approvedAt '{approvedAt}' is not a valid ISO-8601 timestamp.");
-        var channel = ReadString(appEl, "channel", true, errors);
-        var publisherLogin = ReadString(appEl, "publisherLogin", true, errors);
-        var approvalRef = ReadString(appEl, "approvalReference", true, errors);
-        var rationale = ReadString(appEl, "rationale", false, errors);
+        var method = ReadString(appEl, "method", true, errors, "approval.method");
+        if (method is not null && method != "chatgpt-explicit")
+            errors.Add($"approval.method must be 'chatgpt-explicit', found '{method}'.");
 
-        if (approvedBy is null || approvedAt is null || channel is null || publisherLogin is null || approvalRef is null)
+        var approvedAt = ReadString(appEl, "approvedAt", true, errors, "approval.approvedAt");
+        if (approvedAt is not null)
+        {
+            if (!IsoUtcSecondsRegex().IsMatch(approvedAt) ||
+                !DateTimeOffset.TryParseExact(approvedAt, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
+            {
+                errors.Add($"approval.approvedAt '{approvedAt}' must match UTC format YYYY-MM-DDTHH:MM:SSZ.");
+            }
+        }
+
+        var statement = ReadString(appEl, "statement", true, errors, "approval.statement");
+        var approvedHash = ReadString(appEl, "approvedPayloadHash", true, errors, "approval.approvedPayloadHash");
+        if (approvedHash is not null && !Sha256Regex().IsMatch(approvedHash))
+            errors.Add("approval.approvedPayloadHash must be 64 lowercase hex characters.");
+
+        if (method is null || approvedAt is null || statement is null || approvedHash is null)
             return null;
 
-        return new ParsedApprovalMetadata(approvedBy, approvedAt, channel, publisherLogin, approvalRef, rationale);
+        return new ParsedApprovalMetadata(method, approvedAt, statement, approvedHash);
     }
 
-    private static ParsedApprovedTask[] ReadTasks(JsonElement root, string[] declaredModules, List<string> errors)
+    private static ParsedApprovedTask[] ReadTasks(JsonElement root, HashSet<string> declaredModuleSet, List<string> errors)
     {
         if (!root.TryGetProperty("tasks", out var tasksEl) || tasksEl.ValueKind != JsonValueKind.Array)
         {
@@ -383,13 +659,12 @@ public static partial class ApprovedRequirementValidator
             return [];
         }
 
-        var moduleSet = new HashSet<string>(declaredModules, StringComparer.Ordinal);
         var seenTaskIds = new HashSet<string>(StringComparer.Ordinal);
         var list = new List<ParsedApprovedTask>(count);
         var allowedTaskKeys = new HashSet<string>(StringComparer.Ordinal)
         {
-            "id", "title", "description", "technicalInstructions",
-            "impactedModules", "acceptanceCriteria", "testingRequirements", "dependsOn"
+            "id", "kind", "title", "description", "deliverable", "scope",
+            "technicalRequirements", "moduleIds", "dependsOn", "acceptanceCriteria", "tests"
         };
 
         int index = 0;
@@ -402,8 +677,11 @@ public static partial class ApprovedRequirementValidator
                 continue;
             }
 
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var prop in item.EnumerateObject())
             {
+                if (!seenKeys.Add(prop.Name))
+                    errors.Add($"tasks[{index}] duplicate key '{prop.Name}'.");
                 if (!allowedTaskKeys.Contains(prop.Name))
                     errors.Add($"tasks[{index}] contains unexpected property '{prop.Name}'.");
             }
@@ -417,23 +695,29 @@ public static partial class ApprovedRequirementValidator
                     errors.Add($"Duplicate task id '{id}'.");
             }
 
+            var kind = ReadString(item, "kind", true, errors, $"tasks[{index}].kind");
+            if (kind is not null && !AllowedTaskKinds.Contains(kind))
+                errors.Add($"tasks[{index}].kind '{kind}' must be feature, bugfix, refactor, or foundation.");
+
             var tTitle = ReadString(item, "title", true, errors, $"tasks[{index}].title");
             var desc = ReadString(item, "description", true, errors, $"tasks[{index}].description");
-            var techInst = ReadStringArray(item, "technicalInstructions", 1, errors, $"tasks[{index}].technicalInstructions");
-            var mods = ReadStringArray(item, "impactedModules", 1, errors, $"tasks[{index}].impactedModules");
+            var deliverable = ReadString(item, "deliverable", true, errors, $"tasks[{index}].deliverable");
+            var tScope = ReadStringArray(item, "scope", 1, errors, $"tasks[{index}].scope");
+            var techReqs = ReadStringArray(item, "technicalRequirements", 1, errors, $"tasks[{index}].technicalRequirements");
+            var mods = ReadStringArray(item, "moduleIds", 1, errors, $"tasks[{index}].moduleIds", unique: true, pattern: SlugRegex());
+            var deps = ReadStringArray(item, "dependsOn", 0, errors, $"tasks[{index}].dependsOn", unique: true, pattern: TaskIdRegex());
             var ac = ReadStringArray(item, "acceptanceCriteria", 1, errors, $"tasks[{index}].acceptanceCriteria");
-            var tests = ReadStringArray(item, "testingRequirements", 1, errors, $"tasks[{index}].testingRequirements");
-            var deps = ReadStringArray(item, "dependsOn", 0, errors, $"tasks[{index}].dependsOn", unique: true);
+            var tests = ReadStringArray(item, "tests", 1, errors, $"tasks[{index}].tests");
 
             foreach (var m in mods)
             {
-                if (!moduleSet.Contains(m))
+                if (!declaredModuleSet.Contains(m))
                     errors.Add($"Task '{id ?? $"#{index}"}' references undeclared module '{m}'.");
             }
 
-            if (id is not null && tTitle is not null && desc is not null)
+            if (id is not null && kind is not null && tTitle is not null && desc is not null && deliverable is not null)
             {
-                list.Add(new ParsedApprovedTask(id, tTitle, desc, techInst, mods, ac, tests, deps));
+                list.Add(new ParsedApprovedTask(id, kind, tTitle, desc, deliverable, tScope, techReqs, mods, deps, ac, tests));
             }
             index++;
         }
@@ -491,22 +775,24 @@ public static partial class ApprovedRequirementValidator
         return el.GetString()!.Trim();
     }
 
-    private static int? ReadInt(JsonElement obj, string propName, int min, List<string> errors)
+    private static int? ReadInt(JsonElement obj, string propName, int min, int max, List<string> errors)
     {
         if (!obj.TryGetProperty(propName, out var el) || el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out var val))
         {
             errors.Add($"Field '{propName}' must be an integer.");
             return null;
         }
-        if (val < min)
+        if (val < min || val > max)
         {
-            errors.Add($"Field '{propName}' must be >= {min}.");
+            errors.Add($"Field '{propName}' must be between {min} and {max}.");
             return null;
         }
         return val;
     }
 
-    private static string[] ReadStringArray(JsonElement obj, string propName, int minItems, List<string> errors, string? label = null, bool unique = false)
+    private static string[] ReadStringArray(
+        JsonElement obj, string propName, int minItems, List<string> errors,
+        string? label = null, bool unique = false, Regex? pattern = null)
     {
         var display = label ?? propName;
         if (!obj.TryGetProperty(propName, out var el) || el.ValueKind != JsonValueKind.Array)
@@ -518,9 +804,16 @@ public static partial class ApprovedRequirementValidator
         foreach (var item in el.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+            {
                 errors.Add($"Field '{display}' entries must be non-empty strings.");
+            }
             else
-                items.Add(item.GetString()!.Trim());
+            {
+                var s = item.GetString()!.Trim();
+                if (pattern is not null && !pattern.IsMatch(s))
+                    errors.Add($"Field '{display}' entry '{s}' does not match required pattern.");
+                items.Add(s);
+            }
         }
         if (items.Count < minItems)
             errors.Add($"Field '{display}' must have at least {minItems} item(s).");
@@ -529,11 +822,34 @@ public static partial class ApprovedRequirementValidator
         return items.ToArray();
     }
 
+    private static string[] ParseStringArray(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try
+        {
+            return (JsonSerializer.Deserialize<string[]>(json, FactoryCentral.Application.Contracts.FactoryJson.Options) ?? [])
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.Trim())
+                .ToArray();
+        }
+        catch { return []; }
+    }
+
+    private static long[] ParseLongArray(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        try { return JsonSerializer.Deserialize<long[]>(json) ?? []; }
+        catch { return []; }
+    }
+
     [GeneratedRegex(@"^REQ-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")]
     private static partial Regex ReqIdRegex();
 
     [GeneratedRegex(@"^TASK-[0-9]{3,}$")]
     private static partial Regex TaskIdRegex();
+
+    [GeneratedRegex(@"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")]
+    private static partial Regex SlugRegex();
 
     [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
     private static partial Regex RepoSlugRegex();
@@ -543,4 +859,7 @@ public static partial class ApprovedRequirementValidator
 
     [GeneratedRegex(@"^[a-f0-9]{64}$")]
     private static partial Regex Sha256Regex();
+
+    [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")]
+    private static partial Regex IsoUtcSecondsRegex();
 }

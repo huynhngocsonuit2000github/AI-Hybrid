@@ -29,9 +29,13 @@ public class RequirementSourceConfig
     public Guid Id { get; set; } = Guid.NewGuid();
     public string RepoOwner { get; set; } = "huynhngocsonuit2000github";
     public string RepoName { get; set; } = "application-factory-knowledge";
+    public long? ExpectedRepositoryId { get; set; } = 1488766833;
     public string Branch { get; set; } = "main";
     public string ApprovedPathPrefix { get; set; } = "requirements/approved";
     public string AuthorizedPublishersJson { get; set; } = "[\"huynhngocsonuit2000github\"]";
+    public string AuthorizedActorIdsJson { get; set; } = "[120291698]";
+    public string AllowedProjectIdsJson { get; set; } = "[]";
+    public bool RequireMergedPrProvenance { get; set; } = true;
     public bool RequireCommitSignature { get; set; } = false;
     public int PollingIntervalSeconds { get; set; } = 120;
     public bool IsEnabled { get; set; } = false;
@@ -53,7 +57,11 @@ public class IncomingRequirement
     public string SchemaVersion { get; set; } = "2.0";
     public string SourceRepository { get; set; } = string.Empty;
     public string SourceCommit { get; set; } = string.Empty;
+    public string KnowledgeCommit { get; set; } = string.Empty;
     public int KnowledgeRevision { get; set; }
+    public int? PublicationPrNumber { get; set; }
+    public string? MergeCommitSha { get; set; }
+    public string? BlobSha { get; set; }
     public string Title { get; set; } = string.Empty;
     public string PayloadJson { get; set; } = "{}";
     public string PayloadHash { get; set; } = string.Empty;
@@ -95,7 +103,7 @@ public class RequirementJiraMapping
     public string ReadyForAiLabel { get; set; } = "ready-for-ai";
     public string CorrelationLabelPrefix { get; set; } = "fc-ref-";
     public string? CorrelationFieldId { get; set; }
-    public bool CreateParentEpic { get; set; } = true;
+    public bool CreateParentEpic { get; set; } = false;
     public bool IsActive { get; set; } = true;
     public long? ValidatedAtUtc { get; set; }
     public string? ValidationDetail { get; set; }
