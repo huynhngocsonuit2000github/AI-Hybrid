@@ -599,6 +599,106 @@ public class RequirementContractValidationTests
         }
     }
 
+    [Fact]
+    public void UnifiedV3_And_PocFixtures_ValidateSchemaCanonicalHashAndDagStats()
+    {
+        // 1. Personal Expense Tracker (legacy greenfield-1.0 unified reader)
+        var expenseBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+        var expenseOutcome = ApprovedRequirementValidator.ValidatePayloadBytes(expenseBytes);
+        Assert.True(expenseOutcome.IsValid, string.Join("; ", expenseOutcome.Errors));
+        var exp = expenseOutcome.Parsed!;
+        Assert.Equal("REQ-2e6527c7-d070-4312-957c-92e150e61439", exp.RequirementId);
+        Assert.Equal("personal-expense-tracker", exp.ProjectId);
+        Assert.Equal(13, exp.Tasks.Length);
+        Assert.Equal(22, exp.DependencyLinkCount);
+        Assert.Equal(6, exp.WaveCount);
+        Assert.True(exp.RequiresSourceResolution);
+
+        // 2. Todo App (legacy greenfield-1.0 unified reader)
+        var todoBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\todo-app-greenfield-v1.json");
+        var todoOutcome = ApprovedRequirementValidator.ValidatePayloadBytes(todoBytes);
+        Assert.True(todoOutcome.IsValid, string.Join("; ", todoOutcome.Errors));
+        var todo = todoOutcome.Parsed!;
+        Assert.Equal("REQ-5fdb4ab2-fc22-4181-aa15-013a3595fd23", todo.RequirementId);
+        Assert.Equal("todo-app", todo.ProjectId);
+        Assert.Equal(20, todo.Tasks.Length);
+        Assert.Equal(36, todo.DependencyLinkCount);
+        Assert.Equal(8, todo.WaveCount);
+        Assert.True(todo.RequiresSourceResolution);
+
+        // 3. New Unified Contract V3 (omits sourceRepository & sourceCommit at publication time)
+        var v3Dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(RealEntertainmentJson)!;
+        v3Dict["schemaVersion"] = "3.0";
+        v3Dict["projectId"] = "personal-expense-tracker";
+        v3Dict.Remove("sourceRepository");
+        v3Dict.Remove("sourceCommit");
+        var v3Json = Reapprove(v3Dict);
+        var v3Outcome = ApprovedRequirementValidator.ValidatePayload(v3Json);
+        Assert.True(v3Outcome.IsValid, string.Join("; ", v3Outcome.Errors));
+        var v3 = v3Outcome.Parsed!;
+        Assert.Equal("3.0", v3.SchemaVersion);
+        Assert.True(v3.RequiresSourceResolution);
+        Assert.True(string.IsNullOrEmpty(v3.SourceRepository));
+        Assert.True(string.IsNullOrEmpty(v3.SourceCommit));
+        Assert.Equal(3, v3.Tasks.Length);
+        Assert.Equal(2, v3.DependencyLinkCount);
+        Assert.Equal(2, v3.WaveCount);
+    }
+
+    [Fact]
+    public void JiraSyncSnapshotValidator_ValidatesSchema11_States_AndRejectsReversedLinksOrDisallowedFields()
+    {
+        var expenseBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+        var approved = ApprovedRequirementValidator.ValidatePayloadBytes(expenseBytes).Parsed!;
+
+        var tasks = approved.Tasks
+            .Select((t, i) => new FactoryCentral.Infrastructure.Onboarding.JiraSyncTaskEntry(t.Id, $"PERSONAL-{i + 1}", "To Do"))
+            .ToArray();
+        var links = approved.Tasks
+            .SelectMany(t => t.DependsOn.Select(d => new FactoryCentral.Infrastructure.Onboarding.JiraSyncLinkEntry(d, t.Id)))
+            .ToArray();
+
+        Assert.Equal(13, tasks.Length);
+        Assert.Equal(22, links.Length);
+
+        var snap = new FactoryCentral.Infrastructure.Onboarding.PublicJiraSyncSnapshot(
+            SchemaVersion: "1.1",
+            ProjectId: approved.ProjectId,
+            RequirementId: approved.RequirementId,
+            Version: approved.Version,
+            PayloadHash: approved.PayloadHash,
+            Revision: 1,
+            ObservedAt: "2026-12-13T02:00:00Z",
+            JiraProjectUrl: "https://huynhngocsonuit2000.atlassian.net/browse/PERSONAL",
+            Tasks: tasks,
+            Links: links,
+            ProvisioningState: "complete");
+
+        var json = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.Serialize(snap);
+        var (ok, parsedSnap, errs) = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(json, approved.ProjectId, approved);
+        Assert.True(ok, string.Join("; ", errs));
+        Assert.NotNull(parsedSnap);
+        Assert.True(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.IsLogicallyEqual(snap, snap with { Revision = 2, ObservedAt = "2026-12-13T03:00:00Z" }));
+
+        // Reversed edge must fail fail-closed
+        var badLinks = links.Select((l, idx) => idx == 0 ? new FactoryCentral.Infrastructure.Onboarding.JiraSyncLinkEntry(l.Blocked, l.Blocks) : l).ToArray();
+        var reversedJson = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.Serialize(snap with { Links = badLinks });
+        Assert.False(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(reversedJson, approved.ProjectId, approved).Valid);
+
+        // Partial count with state='complete' must fail
+        var partialWrongState = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.Serialize(snap with { Tasks = tasks[..5], Links = [] });
+        Assert.False(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(partialWrongState, approved.ProjectId, approved).Valid);
+
+        // Valid partial snapshot passes
+        var partialOk = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.Serialize(snap with { Tasks = tasks[..5], Links = [], ProvisioningState = "partial" });
+        Assert.True(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(partialOk, approved.ProjectId, approved).Valid);
+
+        // Non-Atlassian URL or extra secret field must fail
+        var badUrl = FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.Serialize(snap with { JiraProjectUrl = "https://jira.internal/browse/PERSONAL" });
+        Assert.False(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(badUrl, approved.ProjectId, approved).Valid);
+        Assert.False(FactoryCentral.Infrastructure.Onboarding.JiraSyncSnapshotValidator.ValidateJson(json.TrimEnd() + ",\"token\":\"x\"}", approved.ProjectId, approved).Valid);
+    }
+
     private static HttpResponseMessage JsonResponse(HttpStatusCode status, object body) =>
         new(status) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
 

@@ -6,12 +6,14 @@ using FactoryCentral.Application.Contracts;
 using FactoryCentral.Infrastructure.AiAccounts;
 using FactoryCentral.Infrastructure.Connectivity;
 using FactoryCentral.Infrastructure.ControlCenter;
+using FactoryCentral.Infrastructure.Deployment;
 using FactoryCentral.Infrastructure.Docker;
 using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.Git;
 using FactoryCentral.Infrastructure.GitHub;
 using FactoryCentral.Infrastructure.Jira;
 using FactoryCentral.Infrastructure.Monitoring;
+using FactoryCentral.Infrastructure.Onboarding;
 using FactoryCentral.Infrastructure.Persistence;
 using FactoryCentral.Infrastructure.Providers;
 using FactoryCentral.Infrastructure.Requirements;
@@ -102,7 +104,23 @@ builder.Services.AddSingleton<FactoryVaultRegistry>();
 var dockerEndpoint = builder.Configuration["Manager:DockerSocket"]
     ?? builder.Configuration["DOCKER_HOST"]
     ?? (OperatingSystem.IsWindows() ? "npipe://./pipe/docker_engine" : "unix:///var/run/docker.sock");
-builder.Services.AddSingleton(_ => new EngineClient(dockerEndpoint));
+var runnerWorkerId = builder.Configuration["Manager:RunnerAgy:WorkerId"] ?? "*";
+var runnerProfilePath = builder.Configuration["Manager:RunnerAgy:SandboxProfile"];
+string? runnerSandboxProfile = null;
+if (!string.IsNullOrWhiteSpace(runnerProfilePath))
+{
+    var resolvedProfile = Path.IsPathRooted(runnerProfilePath)
+        ? runnerProfilePath
+        : new[]
+        {
+            Path.Combine(builder.Environment.ContentRootPath, runnerProfilePath),
+            Path.Combine(AppContext.BaseDirectory, runnerProfilePath)
+        }.FirstOrDefault(File.Exists);
+    if (!string.IsNullOrWhiteSpace(resolvedProfile) && File.Exists(resolvedProfile))
+        runnerSandboxProfile = File.ReadAllText(resolvedProfile);
+}
+var runnerSandboxImage = builder.Configuration["Manager:RunnerAgy:Image"];
+builder.Services.AddSingleton(_ => new EngineClient(dockerEndpoint, runnerWorkerId, runnerSandboxProfile, runnerSandboxImage));
 builder.Services.AddSingleton<ActiveTerminalTracker>();
 builder.Services.AddSingleton<ManagedSshKeyService>();
 builder.Services.AddSingleton<FactoryCentral.Domain.Workers.IWorkerProvider, AgyProvider>();
@@ -125,10 +143,18 @@ builder.Services.AddSingleton<ControlCenterStore>();
 builder.Services.AddSingleton<ExecutionPool>();
 builder.Services.AddSingleton<AgentPolicyService>();
 builder.Services.AddSingleton<AgentRunnerService>();
+builder.Services.AddSingleton<VisualTargetResolver>();
+builder.Services.AddSingleton<QualityGateEvaluatorService>();
+builder.Services.AddSingleton<VisualQaService>();
 builder.Services.AddSingleton<WorkerAiProbeService>();
 builder.Services.AddSingleton<SmartScheduler>();
 builder.Services.AddSingleton<AiAccountService>();
 builder.Services.AddSingleton<JiraProvisionerService>();
+builder.Services.AddSingleton<ProjectOnboardingService>();
+builder.Services.AddSingleton<JiraSyncBackService>();
+builder.Services.AddSingleton<FactoryCentral.Infrastructure.Knowledge.IKnowledgeAnalyzer, FactoryCentral.Infrastructure.Knowledge.WorkerKnowledgeAnalyzer>();
+builder.Services.AddSingleton<FactoryCentral.Infrastructure.Knowledge.KnowledgeFeedbackService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<FactoryCentral.Infrastructure.Knowledge.KnowledgeFeedbackService>());
 
 builder.Services.AddSingleton<StatsCollector>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<StatsCollector>());
@@ -138,6 +164,21 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<ExecutionOrchestra
 
 builder.Services.AddSingleton<RequirementSyncService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<RequirementSyncService>());
+
+builder.Services.AddSingleton<JiraTaskPollingService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<JiraTaskPollingService>());
+
+builder.Services.AddSingleton<PrLifecycleAutomationService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PrLifecycleAutomationService>());
+
+builder.Services.AddSingleton<DeploymentWorkspace>();
+builder.Services.AddSingleton<DeploymentVerifier>();
+builder.Services.AddSingleton<IDeploymentAgent, DevOpsAgent>();
+builder.Services.AddSingleton<DockerDeploymentEngine>();
+builder.Services.AddSingleton<PagesDeploymentEngine>();
+builder.Services.AddSingleton<DeploymentKnowledgePublisher>();
+builder.Services.AddSingleton<DeploymentManager>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeploymentManager>());
 
 var enableDockerReconciler = builder.Configuration.GetValue("Factory:EnableDockerReconciler", true);
 if (enableDockerReconciler)
@@ -195,22 +236,55 @@ if (args.Length > 0 && string.Equals(args[0], "healthcheck", StringComparison.Or
     return;
 }
 
+if (args.Length > 0 && string.Equals(args[0], "upgrade-db", StringComparison.OrdinalIgnoreCase))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<FactoryCentralDbContext>();
+    var repairedColumns = await FactoryCentralDatabaseUpgrade.ApplyAsync(db);
+    Console.WriteLine($"Database upgrade complete. Added {repairedColumns} missing deployment columns.");
+    return;
+}
+
+if (args.Length >= 3 && string.Equals(args[0], "atlas-pr", StringComparison.OrdinalIgnoreCase))
+{
+    await using (var scope = app.Services.CreateAsyncScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<FactoryCentralDbContext>();
+        await db.Database.MigrateAsync();
+    }
+    var kb = app.Services.GetRequiredService<FactoryCentral.Infrastructure.Knowledge.KnowledgeFeedbackService>();
+    var res = await kb.PublishRepositoryFilesPrAsync(args[1], args[2..], "feat(atlas): proposal lifecycle, knowledge sync status & jira-sync v1.2");
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(res));
+    Environment.ExitCode = res.Success ? 0 : 1;
+    return;
+}
+
 // Initialize & migrate database on startup
 {
     await using var scope = app.Services.CreateAsyncScope();
     var db = scope.ServiceProvider.GetRequiredService<FactoryCentralDbContext>();
-    await db.Database.MigrateAsync();
+    var repairedColumns = await FactoryCentralDatabaseUpgrade.ApplyAsync(db);
+    if (repairedColumns > 0)
+        app.Logger.LogInformation("Added {ColumnCount} missing deployment columns during database upgrade.", repairedColumns);
     await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
 
     var templates = scope.ServiceProvider.GetRequiredService<WorkerTemplateService>();
     var defaultImg = app.Configuration["Manager:WorkerImage"] ?? "local/awm-worker:v1";
     await templates.SeedDefaultsAsync(defaultImg);
 
-    var orchestrator = app.Services.GetRequiredService<ExecutionOrchestratorService>();
-    var recovered = app.Services.GetRequiredService<ControlCenterStore>().RecoverInterruptedExecutions();
-    if (recovered > 0)
+    var visualTargets = scope.ServiceProvider.GetRequiredService<FactoryCentral.Infrastructure.Execution.VisualTargetResolver>();
+    var existingReqs = await db.IncomingRequirements.AsNoTracking().ToListAsync();
+    foreach (var existingReq in existingReqs)
     {
-        app.Logger.LogInformation("Recovered {Count} interrupted executions into safe Recovery Required state.", recovered);
+        try
+        {
+            await visualTargets.EnsureDesignArtifactForRequirementAsync(existingReq);
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning(ex, "Could not backfill design artifact for {RequirementId} v{Version}",
+                existingReq.RequirementId, existingReq.Version);
+        }
     }
 }
 
@@ -243,6 +317,9 @@ app.MapSessionAndSystemEndpoints();
 app.MapWorkerManagerEndpoints();
 app.MapControlCenterEndpoints();
 app.MapRequirementSyncEndpoints();
+app.MapOnboardingEndpoints();
+app.MapKnowledgeSyncEndpoints();
+app.MapDeploymentEndpoints();
 app.MapHub<FactoryHub>("/hubs/factory");
 app.MapFallbackToFile("index.html");
 

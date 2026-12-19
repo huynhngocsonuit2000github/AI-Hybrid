@@ -11,6 +11,8 @@ public sealed class ActiveTerminalTracker
 {
     private readonly ConcurrentDictionary<Guid, int> _activeSessions = new();
 
+    public event Action<Guid>? SessionEnded;
+
     public IDisposable EnterSession(Guid workerId)
     {
         _activeSessions.AddOrUpdate(workerId, 1, (_, current) => current + 1);
@@ -29,10 +31,11 @@ public sealed class ActiveTerminalTracker
 
     private void ExitSession(Guid workerId)
     {
-        _activeSessions.AddOrUpdate(workerId, 0, (_, current) => Math.Max(0, current - 1));
-        if (_activeSessions.TryGetValue(workerId, out var remaining) && remaining <= 0)
+        var remaining = _activeSessions.AddOrUpdate(workerId, 0, (_, current) => Math.Max(0, current - 1));
+        if (remaining <= 0)
         {
             _activeSessions.TryRemove(workerId, out _);
+            SessionEnded?.Invoke(workerId);
         }
     }
 

@@ -1,3 +1,4 @@
+using FactoryCentral.Domain.Deployment;
 using FactoryCentral.Infrastructure.DataMigration;
 using FactoryCentral.Infrastructure.Persistence;
 using Microsoft.Data.Sqlite;
@@ -21,6 +22,47 @@ public class DatabaseMigrationTests : IDisposable
         {
             try { Directory.Delete(_tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 1)]
+    public async Task DeploymentUpgradeRepairsAlreadyAppliedMigrationWithoutLosingRows(bool keepReviewColumns, int expectedRepairs)
+    {
+        var options = new DbContextOptionsBuilder<FactoryCentralDbContext>()
+            .UseSqlite($"Data Source={Path.Combine(_tempDir, "deployment-upgrade.db")}")
+            .Options;
+        await using var db = new FactoryCentralDbContext(options);
+        await db.Database.MigrateAsync();
+        var target = new DeploymentConfiguration { ProjectId = Guid.NewGuid(), Mode = DeploymentModes.Pages, InitializingPagesSite = true };
+        var job = new DeploymentJob
+        {
+            DeploymentId = target.Id, ProjectId = target.ProjectId, Mode = target.Mode, Status = "WaitingForMerge",
+            ReviewedHeadSha = new string('a', 40), ReviewSummary = "Reviewed", Logs = "Build log"
+        };
+        var secret = new DeploymentSecret { DeploymentId = target.Id, Name = "example", ProtectedValue = "encrypted-fixture" };
+        db.AddRange(target, job, secret);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE DeploymentConfigurations DROP COLUMN InitializingPagesSite;");
+        if (!keepReviewColumns)
+        {
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE DeploymentJobs DROP COLUMN ReviewedHeadSha;");
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE DeploymentJobs DROP COLUMN ReviewSummary;");
+        }
+        Assert.Contains("20261213083618_AiDeploymentManager", await db.Database.GetAppliedMigrationsAsync());
+
+        Assert.Equal(expectedRepairs, await FactoryCentralDatabaseUpgrade.ApplyAsync(db));
+        Assert.Equal(0, await FactoryCentralDatabaseUpgrade.ApplyAsync(db));
+
+        Assert.False((await db.DeploymentConfigurations.SingleAsync(row => row.Id == target.Id)).InitializingPagesSite);
+        var upgraded = await db.DeploymentJobs.SingleAsync(row => row.Id == job.Id);
+        Assert.Equal(job.Status, upgraded.Status);
+        Assert.Equal(job.Logs, upgraded.Logs);
+        Assert.Equal(keepReviewColumns ? job.ReviewedHeadSha : null, upgraded.ReviewedHeadSha);
+        Assert.Equal(keepReviewColumns ? job.ReviewSummary : null, upgraded.ReviewSummary);
+        Assert.Equal(secret.ProtectedValue, (await db.DeploymentSecrets.SingleAsync(row => row.Id == secret.Id)).ProtectedValue);
     }
 
     [Fact]

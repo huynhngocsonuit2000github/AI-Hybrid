@@ -45,9 +45,10 @@ public sealed partial class ControlCenterStore
         return db.TaskDeliveries.Where(d => d.MergedAt == null && d.ClosedWithoutMergeAt == null).ToList();
     }
 
-    public bool MarkDeliveryMerged(string taskId, string? mergedAt = null)
+    public bool MarkDeliveryMerged(string taskId, string? mergedAt = null, string? mergeCommitSha = null)
     {
         var ts = mergedAt ?? Timestamp(DateTimeOffset.UtcNow);
+        bool queueChanged;
         _writeLock.Enter();
         try
         {
@@ -55,26 +56,126 @@ public sealed partial class ControlCenterStore
             var d = db.TaskDeliveries.FirstOrDefault(x => x.TaskId == taskId);
             if (d is null) return false;
             d.MergedAt ??= ts;
+            if (!string.IsNullOrWhiteSpace(mergeCommitSha) && string.IsNullOrWhiteSpace(d.MergeCommitSha))
+                d.MergeCommitSha = mergeCommitSha.Trim().ToLowerInvariant();
+            queueChanged = CleanupDeliveryQueueAndConflictsLocked(
+                db, taskId, ts, "Resolved",
+                $"[{ts}] PR #{d.PrNumber} merged; cancelling obsolete pending/recovery execution.");
+            if (!string.IsNullOrWhiteSpace(d.IssueKey))
+            {
+                var hasActiveDeployment = db.DeploymentConfigurations
+                    .Any(c => c.ProjectId == d.RepositoryId && (c.TargetAuthorized || c.AutoDeploy || c.Status == "Running"));
+                if (hasActiveDeployment)
+                {
+                    d.PipelineStage = PipelineStages.ReadyForMerge;
+                    UpsertJiraDependencyStateInDb(db, d.IssueKey, "In Progress", ["ai-awaiting-deploy"], true, true, null, null, ts);
+                }
+                else
+                {
+                    d.PipelineStage = PipelineStages.DeployedAndVerified;
+                    d.DeployedVerifiedAt ??= ts;
+                    d.DeployedCommitSha ??= d.MergeCommitSha ?? d.RemoteCommitSha;
+                    UpsertJiraDependencyStateInDb(db, d.IssueKey, "Done", ["ai-done"], true, true, null, null, ts);
+                    if (RefreshQueuedDependenciesInDb(db) > 0)
+                        queueChanged = true;
+                }
+            }
             db.SaveChanges();
-            return true;
         }
         finally { _writeLock.Exit(); }
+
+        if (queueChanged) QueueChanged?.Invoke();
+        return true;
     }
 
     public void MarkDeliveryClosedWithoutMerge(string taskId)
     {
+        var ts = Timestamp(DateTimeOffset.UtcNow);
+        bool queueChanged;
         _writeLock.Enter();
         try
         {
             using var db = _dbFactory.CreateDbContext();
             var d = db.TaskDeliveries.FirstOrDefault(x => x.TaskId == taskId);
-            if (d is not null)
-            {
-                d.ClosedWithoutMergeAt ??= Timestamp(DateTimeOffset.UtcNow);
-                db.SaveChanges();
-            }
+            if (d is null) return;
+            d.ClosedWithoutMergeAt ??= ts;
+            queueChanged = CleanupDeliveryQueueAndConflictsLocked(
+                db, taskId, ts, "Closed",
+                $"[{ts}] PR #{d.PrNumber} closed without merge; cancelling obsolete pending/recovery execution.");
+            db.SaveChanges();
         }
         finally { _writeLock.Exit(); }
+
+        if (queueChanged) QueueChanged?.Invoke();
+    }
+
+    public int CleanupCompletedDeliveryExecutions()
+    {
+        var ts = Timestamp(DateTimeOffset.UtcNow);
+        var cleaned = 0;
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var completedDeliveries = db.TaskDeliveries
+                .Where(d => d.MergedAt != null || d.ClosedWithoutMergeAt != null)
+                .Select(d => new { d.TaskId, d.PrNumber, IsMerged = d.MergedAt != null })
+                .ToList();
+            if (completedDeliveries.Count == 0) return 0;
+
+            foreach (var d in completedDeliveries)
+            {
+                var status = d.IsMerged ? "Resolved" : "Closed";
+                var msg = d.IsMerged
+                    ? $"[{ts}] PR #{d.PrNumber} already merged; cancelling obsolete pending/recovery execution."
+                    : $"[{ts}] PR #{d.PrNumber} already closed without merge; cancelling obsolete pending/recovery execution.";
+                if (CleanupDeliveryQueueAndConflictsLocked(db, d.TaskId, ts, status, msg))
+                    cleaned++;
+            }
+
+            if (cleaned > 0)
+                db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+
+        if (cleaned > 0) QueueChanged?.Invoke();
+        return cleaned;
+    }
+
+    private static bool CleanupDeliveryQueueAndConflictsLocked(
+        FactoryCentral.Infrastructure.Persistence.FactoryCentralDbContext db,
+        string taskId,
+        string ts,
+        string resolvedConflictStatus,
+        string logNote)
+    {
+        var changed = false;
+        var staleExecs = db.TaskExecutions
+            .Where(e => e.TaskId == taskId && (e.Status == "Queued" || e.Status == "Recovery Required"))
+            .ToList();
+        foreach (var ex in staleExecs)
+        {
+            ex.Status = "Cancelled";
+            ex.Stage = "cancelled";
+            ex.FinishedAt ??= ts;
+            ex.UpdatedAt = ts;
+            ex.ErrorMessage = null;
+            ex.Logs += $"\n{logNote}";
+            changed = true;
+        }
+
+        var openConflicts = db.PrConflicts
+            .Where(c => c.TaskId == taskId && c.Status != "Resolved" && c.Status != "Closed")
+            .ToList();
+        foreach (var c in openConflicts)
+        {
+            c.Status = resolvedConflictStatus;
+            c.JiraSyncedAt ??= ts;
+            c.UpdatedAt = ts;
+            changed = true;
+        }
+
+        return changed;
     }
 
     public void UpdateDeliveryCommits(string taskId, string commitSha, string remoteCommitSha)
@@ -92,6 +193,10 @@ public sealed partial class ControlCenterStore
             }
             var staleReviews = db.PrReviews.Where(r => r.TaskId == taskId && r.Status == "Reviewed" && r.HeadSha != remoteCommitSha).ToList();
             foreach (var r in staleReviews) { r.Status = "Stale"; r.UpdatedAt = now; }
+            var staleGates = db.QualityGateRuns.Where(g => g.TaskId == taskId && !g.IsStale && g.HeadSha != remoteCommitSha).ToList();
+            foreach (var g in staleGates) { g.IsStale = true; g.StaleReason = $"Superseded by new commit {remoteCommitSha}."; g.UpdatedAtUtc = now; }
+            var staleVqa = db.VisualQaRuns.Where(v => v.TaskId == taskId && !v.IsStale && v.HeadSha != remoteCommitSha).ToList();
+            foreach (var v in staleVqa) { v.IsStale = true; v.Status = "Stale"; v.StaleReason = $"Superseded by new commit {remoteCommitSha}."; v.UpdatedAtUtc = now; }
             db.SaveChanges();
         }
         finally { _writeLock.Exit(); }
@@ -271,7 +376,7 @@ public sealed partial class ControlCenterStore
 
     public (PrReview? Review, TaskExecution? Execution, bool Created, string Message) SubmitReviewFix(
         string issueKey, string provider, string? verification, int timeoutSeconds,
-        bool approveWithoutChecks, int maxReviewFixCycles = 3)
+        bool approveWithoutChecks, int maxReviewFixCycles = 5)
     {
         var now = Timestamp(DateTimeOffset.UtcNow);
         _writeLock.Enter();
@@ -305,11 +410,19 @@ public sealed partial class ControlCenterStore
                 return (review, active, false, $"Execution {active.ExecutionId} for {issueKey} is already {active.Status}.");
 
             var fixCount = db.PrReviews.Count(r => r.TaskId == review.TaskId && r.FixExecutionId != null);
-            if (fixCount >= maxReviewFixCycles)
+            var totalFixExecs = db.TaskExecutions.Count(e => e.TaskId == review.TaskId && e.ExecutionType == "review_fix");
+            if (fixCount >= maxReviewFixCycles || totalFixExecs >= maxReviewFixCycles * 3)
             {
                 var reason = $"{issueKey} reached the maximum of {maxReviewFixCycles} automatic review-fix cycles.";
-                SetTaskLifecycle(review.TaskId, "Blocked", "ai-human-required", reason: reason,
-                    prUrl: review.PrUrl, commentBody: $"Automatic review-fix stopped after {fixCount}/{maxReviewFixCycles} attempts: {reason}");
+                var delBlocked = db.TaskDeliveries.FirstOrDefault(d => d.TaskId == review.TaskId);
+                if (delBlocked is not null)
+                {
+                    delBlocked.PipelineStage = PipelineStages.Blocked;
+                    delBlocked.BlockedReason = reason;
+                    delBlocked.RetryCount = fixCount;
+                }
+                SetTaskLifecycle(review.TaskId, "Blocked", "ai-blocked", reason: reason,
+                    prUrl: review.PrUrl, commentBody: $"Autonomous correction loop exhausted ({fixCount}/{maxReviewFixCycles} cycles) and marked BLOCKED: {reason}");
                 return (review, null, false, reason);
             }
 
@@ -342,6 +455,12 @@ public sealed partial class ControlCenterStore
             review.FixExecutionId = executionId;
             review.FixSyncedAt = null;
             review.UpdatedAt = now;
+            var del = db.TaskDeliveries.FirstOrDefault(d => d.TaskId == review.TaskId);
+            if (del is not null)
+            {
+                del.RetryCount = Math.Max(del.RetryCount + 1, fixCount + 1);
+                del.PipelineStage = PipelineStages.Fixing;
+            }
             db.SaveChanges();
             QueueChanged?.Invoke();
             return (review, exec, true, $"Queued review fix for {issueKey} PR #{review.PrNumber}.");
@@ -364,6 +483,25 @@ public sealed partial class ControlCenterStore
             using var db = _dbFactory.CreateDbContext();
             var rev = db.PrReviews.FirstOrDefault(r => r.FixExecutionId == fixExecutionId);
             if (rev is not null) { rev.FixStatus = fixStatus; rev.UpdatedAt = now; db.SaveChanges(); }
+        }
+        finally { _writeLock.Exit(); }
+    }
+
+    public void MarkReviewForReReview(string fixExecutionId)
+    {
+        var now = Timestamp(DateTimeOffset.UtcNow);
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var rev = db.PrReviews.FirstOrDefault(r => r.FixExecutionId == fixExecutionId);
+            if (rev is not null)
+            {
+                rev.FixStatus = "PR Updated";
+                rev.Status = "Stale";
+                rev.UpdatedAt = now;
+                db.SaveChanges();
+            }
         }
         finally { _writeLock.Exit(); }
     }
@@ -426,19 +564,24 @@ public sealed partial class ControlCenterStore
                 };
                 db.PrConflicts.Add(existing);
             }
-            else if ((existing.HeadSha != headSha || existing.BaseSha != baseSha) &&
-                     existing.Status is not ("WaitingForWorker" or "ResolvingConflict" or "Verifying"))
+            else if (existing.Status is not ("WaitingForWorker" or "ResolvingConflict" or "Verifying" or "NeedsHumanReview"))
             {
-                existing.PrUrl = prUrl;
-                existing.BaseBranch = baseBranch;
-                existing.HeadSha = headSha;
-                existing.BaseSha = baseSha;
-                existing.Status = "MergeConflictDetected";
-                existing.AttemptCount = 0;
-                existing.ExecutionId = null;
-                existing.ErrorMessage = null;
-                existing.JiraSyncedAt = null;
-                existing.UpdatedAt = now;
+                var shasChanged = existing.HeadSha != headSha || existing.BaseSha != baseSha;
+                if (shasChanged || existing.Status == "PRUpdated")
+                {
+                    existing.PrUrl = prUrl;
+                    existing.BaseBranch = baseBranch;
+                    existing.HeadSha = headSha;
+                    existing.BaseSha = baseSha;
+                    existing.Status = "MergeConflictDetected";
+                    // Reset attempts only when a new commit/base SHA is detected; preserve AttemptCount
+                    // when re-opening a PRUpdated record under cached GitHub SHAs so maxConflictAttempts still caps loops.
+                    if (shasChanged) existing.AttemptCount = 0;
+                    existing.ExecutionId = null;
+                    existing.ErrorMessage = null;
+                    existing.JiraSyncedAt = null;
+                    existing.UpdatedAt = now;
+                }
             }
             db.SaveChanges();
             return existing;

@@ -1,0 +1,386 @@
+<section class="space-y-5">
+  <header class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight">Deployments</h1>
+      <p class="mt-1 text-sm text-zinc-500">Manage GitHub Pages and Docker Compose deployments for registered projects.</p>
+    </div>
+    <button type="button" class="button primary" (click)="openWizard()">Configure deployment</button>
+  </header>
+
+  @if (error() && !wizard() && !selected()) { <p class="message error" role="alert">{{ error() }}</p> }
+  @if (listError() && !wizard() && !selected()) { <p class="message error" role="alert">{{ listError() }}</p> }
+  @if (notice() && !wizard() && !selected()) { <p class="message" role="status">{{ notice() }}</p> }
+
+  <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+    @for (metric of metrics(); track metric.label) {
+      <div class="panel px-4 py-3">
+        <div class="text-xs font-medium text-zinc-500">{{ metric.label }}</div>
+        <div class="mt-1 text-2xl font-semibold tabular-nums">{{ metric.value }}</div>
+      </div>
+    }
+  </div>
+
+  <div class="panel overflow-hidden">
+    <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+      <h2 class="font-semibold">Applications</h2>
+      <input class="field sm:max-w-60" aria-label="Filter deployments" placeholder="Filter applications" [ngModel]="filter()" (ngModelChange)="filter.set($event)" />
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-left text-xs">
+        <thead class="muted">
+          <tr><th>Project</th><th>Deployment mode</th><th>Status</th><th>Application URL</th><th>Version</th><th>Auto deploy</th><th>Last deployment</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+          @for (row of filtered(); track row.configuration.id) {
+            @let c = row.configuration;
+            @let runningJob = active(row.latest);
+            @let status = targetStatus(row);
+            <tr>
+              <td>
+                <button type="button" class="text-left font-semibold hover:underline" (click)="openDetails(row)">{{ row.projectName }}</button>
+                <div class="my-0.5 text-zinc-500">{{ c.environment }}</div>
+              </td>
+              <td>{{ modeLabel(c.mode) }}</td>
+              <td><span class="pill" [attr.data-tone]="tone(status)">{{ label(status) }}</span></td>
+              <td>
+                @if (c.applicationUrl) {
+                  <a class="link max-w-52 truncate" [href]="c.applicationUrl" target="_blank" rel="noopener noreferrer" [title]="c.applicationUrl">{{ c.applicationUrl }}</a>
+                } @else { <span class="text-zinc-500">—</span> }
+              </td>
+              <td><code [title]="c.currentCommitSha || ''">{{ short(c.currentCommitSha) }}</code></td>
+              <td>{{ c.autoDeploy ? ((c.autoApprove || globalAutoApprove()) ? 'Auto (No approval)' : 'Enabled') : 'Manual' }}</td>
+              <td class="whitespace-nowrap">{{ c.lastDeploymentAt ? (c.lastDeploymentAt | date:'mediumDate') : '—' }}</td>
+              <td>
+                <div class="flex flex-wrap gap-1.5">
+                  @if (row.latest?.status === 'AwaitingApproval') {
+                    <button type="button" class="button small primary" (click)="openDetails(row, 'AI Analysis')">Review plan</button>
+                  } @else if (!runningJob && c.targetAuthorized) {
+                    <button type="button" class="button small primary" [disabled]="busy()" (click)="queue(row, 'Deploy')">Deploy</button>
+                  }
+                  <button type="button" class="button small" (click)="openDetails(row)">Details</button>
+                </div>
+              </td>
+            </tr>
+          } @empty {
+            <tr><td colspan="8" class="py-12 text-center text-sm text-zinc-500">
+              {{ loading() ? 'Loading deployments…' : filter() ? 'No applications match this filter.' : 'No deployments configured. Select a registered project to set up a target.' }}
+            </td></tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<fc-detail-drawer [open]="wizard() !== null" [title]="editing ? 'Deployment configuration' : 'Set up a deployment'" subtitle="Deployments" (close)="wizard.set(null)">
+  <div class="space-y-4">
+    @if (error() && wizard()) { <p class="message error" role="alert">{{ error() }}</p> }
+    @if (wizard() === 'select') {
+      <div class="space-y-2">
+        <label for="deployment-project" class="field-label">Project</label>
+        <select id="deployment-project" class="field" [(ngModel)]="projectId">
+          <option value="">Select a registered project</option>
+          @for (entry of projects(); track entry.project.id) {
+            <option [value]="entry.project.id">{{ entry.project.name }}</option>
+          }
+        </select>
+      </div>
+      <fieldset class="grid gap-2 sm:grid-cols-2">
+        <legend class="field-label mb-2">Deployment mode</legend>
+        <label class="choice panel" [class.chosen]="form.mode === 'GitHubPages'">
+          <input type="radio" name="deployment-mode" value="GitHubPages" [(ngModel)]="form.mode" />
+          <span><strong>GitHub Pages</strong><small>Static websites, frontends, and browser games.</small></span>
+        </label>
+        <label class="choice panel" [class.chosen]="form.mode === 'DockerCompose'">
+          <input type="radio" name="deployment-mode" value="DockerCompose" [(ngModel)]="form.mode" />
+          <span><strong>Local Docker Compose</strong><small>Applications with services, backends, or databases.</small></span>
+        </label>
+      </fieldset>
+      <button type="button" class="button primary" [disabled]="!projectId" (click)="chooseTarget()">Continue</button>
+    }
+    @if (wizard() === 'target') {
+      <div class="panel flex items-center justify-between gap-3 px-4 py-3">
+        <div>
+          <div class="font-semibold">{{ modeLabel(form.mode) }}</div>
+          <div class="text-xs text-zinc-500">{{ editing ? 'Update your deployment target and verification settings.' : 'Choose how Runner prepares and verifies this target.' }}</div>
+        </div>
+        @if (!editing) { <button type="button" class="button small" (click)="wizard.set('select')">Change</button> }
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="field-label">Source branch<input class="field" [(ngModel)]="form.sourceBranch" /></label>
+        <label class="field-label">Environment<input class="field" [(ngModel)]="form.environment" /></label>
+        <label class="field-label">DevOps worker
+          <select class="field" [(ngModel)]="form.preferredWorkerId">
+            <option [ngValue]="null">Use project worker policy</option>
+            @for (entry of workers(); track entry.worker.workerId) {
+              <option [ngValue]="entry.worker.workerId">{{ entry.worker.displayName }}</option>
+            }
+          </select>
+        </label>
+        <label class="field-label">Maximum AI recovery attempts<input type="number" min="0" max="5" class="field" [(ngModel)]="form.maxRecoveryAttempts" /></label>
+        @if (form.mode === 'DockerCompose') {
+          <label class="field-label">Local port <small>0 lets Docker choose an available port.</small>
+            <input class="field" type="number" min="0" max="65535" [(ngModel)]="form.localPort" />
+          </label>
+        }
+      </div>
+      <fieldset class="panel space-y-2.5 px-4 py-3">
+        <legend class="field-label px-1">Deployment policy</legend>
+        <label class="check"><input type="checkbox" [(ngModel)]="form.targetAuthorized" />
+          {{ form.mode === 'GitHubPages' ? 'Authorize Runner to configure GitHub Pages and publish this site' : 'Authorize Runner to deploy this application on the local Docker host' }}
+        </label>
+        <label class="check"><input type="checkbox" [(ngModel)]="form.autoDeploy" /> Deploy after changes merge into the source branch</label>
+        <label class="check"><input type="checkbox" [(ngModel)]="form.autoBootstrap" /> Prepare missing deployment files for the first deployable merge</label>
+        <label class="check"><input type="checkbox" [(ngModel)]="form.autoApprove" /> Automatically approve deployment plans without waiting for manual review</label>
+        <label class="check"><input type="checkbox" [(ngModel)]="form.publishKnowledge" /> Synchronize deployment outcomes to Atlas</label>
+        @if (form.publishKnowledge) { <label class="check"><input type="checkbox" [(ngModel)]="form.publishUrl" /> Allow Atlas to publish the application URL</label> }
+      </fieldset>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="field-label">Required source files <small>One repository-relative path per line.</small>
+          <textarea class="field font-mono" rows="3" placeholder="src/index.html" [(ngModel)]="readiness"></textarea>
+        </label>
+        <label class="field-label">Verification endpoints <small>One path per line. Add | to specify expected content.</small>
+          <textarea class="field font-mono" rows="3" placeholder="/health | ready" [(ngModel)]="probes"></textarea>
+        </label>
+        @if (form.mode === 'DockerCompose') {
+          <label class="field-label">Environment variables <small>Non-sensitive NAME=value entries.</small>
+            <textarea class="field font-mono" rows="3" placeholder="APP_ENV=production" [(ngModel)]="environment"></textarea>
+          </label>
+          <label class="field-label">Secret references <small>Use NAME=stored-secret-name. Save the value in Environment after configuring the target.</small>
+            <textarea class="field font-mono" rows="3" placeholder="DB_PASSWORD=database-password" [(ngModel)]="references"></textarea>
+          </label>
+        }
+      </div>
+      <div class="flex flex-wrap justify-end gap-2 border-t pt-4" style="border-color: var(--line)">
+        <button class="button" type="button" [disabled]="busy()" (click)="saveTarget(false)">Save settings</button>
+        <button class="button primary" type="button" [disabled]="busy()" (click)="saveTarget(true)">Save and analyze</button>
+      </div>
+    }
+  </div>
+</fc-detail-drawer>
+
+<fc-detail-drawer [open]="!!selected() && wizard() === null" [title]="selected()?.projectName || 'Deployment details'"
+  [subtitle]="selected() ? modeLabel(selected()!.configuration.mode) : 'Deployments'" widthClass="max-w-4xl" (close)="closeDetails()">
+  @if (selected(); as row) {
+    @let c = row.configuration;
+    @let job = focusedJob();
+    @let status = targetStatus(row);
+    <div class="space-y-4">
+      @if (error()) { <p class="message error" role="alert">{{ error() }}</p> }
+      @if (historyError() || listError()) { <p class="message error" role="alert">{{ historyError() || listError() }}</p> }
+      @if (notice()) { <p class="message" role="status">{{ notice() }}</p> }
+      <nav class="flex flex-wrap gap-1 border-b pb-2" style="border-color: var(--line)" aria-label="Deployment details">
+        @for (item of tabs; track item) {
+          @if (c.mode === 'DockerCompose' || (item !== 'Services' && item !== 'Environment')) {
+            <button type="button" class="tab" [class.current]="tab() === item" [attr.aria-current]="tab() === item ? 'page' : null" (click)="setTab(item)">{{ item }}</button>
+          }
+        }
+      </nav>
+      @switch (tab()) {
+        @case ('Overview') {
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <span class="pill" [attr.data-tone]="tone(status)">{{ label(status) }}</span>
+            <div class="flex flex-wrap gap-2">
+              @if (c.applicationUrl) { <a class="button" [href]="c.applicationUrl" target="_blank" rel="noopener noreferrer">Open application</a> }
+              <button class="button" type="button" (click)="openWizard(row)">Configure</button>
+              @if (!active(row.latest)) {
+                @if (c.targetAuthorized) { <button class="button primary" type="button" [disabled]="busy()" (click)="queue(row, 'Deploy')">Deploy</button> }
+                @if (c.currentCommitSha) {
+                  <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Redeploy')">Redeploy</button>
+                  @if (c.mode === 'DockerCompose') {
+                    @if (c.status === 'Stopped') {
+                      <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Start')">Start</button>
+                    } @else {
+                      <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Stop')">Stop</button>
+                      <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Restart')">Restart</button>
+                    }
+                  }
+                }
+              }
+              @if (active(job)) { <button class="button" type="button" [disabled]="busy()" (click)="cancel(job!)">Cancel job</button> }
+            </div>
+          </div>
+          <dl class="definition panel">
+            <div><dt>Current commit</dt><dd><code class="break-all">{{ c.currentCommitSha || '—' }}</code></dd></div>
+            <div><dt>Previous commit</dt><dd><code class="break-all">{{ c.previousCommitSha || '—' }}</code></dd></div>
+            <div><dt>Source branch</dt><dd>{{ c.sourceBranch }}</dd></div>
+            <div><dt>Last verified deployment</dt><dd>{{ c.lastDeploymentAt ? (c.lastDeploymentAt | date:'medium') : '—' }}</dd></div>
+            <div><dt>Policy</dt><dd>{{ c.autoDeploy ? 'Automatic' : 'Manual' }}{{ c.autoBootstrap ? ' · Automatic bootstrap' : '' }}{{ (c.autoApprove || globalAutoApprove()) ? ' · Auto approve' : '' }}</dd></div>
+            <div><dt>Target</dt><dd>{{ c.targetAuthorized ? 'Authorized' : 'Approval required' }}</dd></div>
+          </dl>
+          @if (job) {
+            <div class="panel space-y-3 px-4 py-3">
+              <div class="flex flex-wrap justify-between gap-2"><h3 class="font-semibold">{{ job.operation }} · {{ job.trigger }}</h3><code>{{ short(job.targetCommitSha) }}</code></div>
+              @if (job.errorMessage) { <p class="text-sm text-zinc-500">{{ job.errorMessage }}</p> }
+              @if (job.pullRequestUrl) { <a class="link" [href]="job.pullRequestUrl" target="_blank" rel="noopener noreferrer">Open related pull request</a> }
+              @if (job.status === 'WaitingForMerge') { <p class="text-sm text-zinc-500">Runner will deploy after the configuration pull request passes review and merges.</p> }
+              @if (job.status === 'WaitingForGitHub') { <p class="text-sm text-zinc-500">Runner will retry after {{ job.runAfter | date:'medium' }}.</p> }
+              <div class="flex flex-wrap gap-2">
+                @if (job.status === 'AwaitingApproval') { <button class="button primary" type="button" (click)="tab.set('AI Analysis')">Review deployment plan</button> }
+                @if (job.status === 'Failed') { <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Retry', job)">Retry failed deployment</button> }
+                <button class="button" type="button" (click)="tab.set('Logs')">View logs</button>
+                <button class="button" type="button" (click)="tab.set('History')">View history</button>
+              </div>
+            </div>
+          }
+        }
+        @case ('Configuration') {
+          <dl class="definition panel">
+            <div><dt>Repository</dt><dd><a class="link" [href]="c.repositoryUrl" target="_blank" rel="noopener noreferrer">{{ c.repositoryUrl }}</a></dd></div>
+            <div><dt>Source branch</dt><dd>{{ c.sourceBranch }}</dd></div>
+            <div><dt>Environment</dt><dd>{{ c.environment }}</dd></div>
+            <div><dt>Application port</dt><dd>{{ c.mode === 'DockerCompose' ? (c.localPort || 'Allocated by Docker') : 'HTTPS' }}</dd></div>
+            <div><dt>Recovery attempts</dt><dd>{{ c.maxRecoveryAttempts }}</dd></div>
+            <div><dt>Atlas publication</dt><dd>{{ c.publishKnowledge ? (c.publishUrl ? 'Status and URL' : 'Status only') : 'Disabled' }}</dd></div>
+          </dl>
+          <div class="flex gap-2">
+            <button class="button" type="button" (click)="openWizard(row)">Edit configuration</button>
+            @if (!active(row.latest)) { <button class="button primary" type="button" [disabled]="busy()" (click)="queue(row, 'Analyze')">Analyze repository</button> }
+          </div>
+        }
+        @case ('Services') {
+          @let observed = runtime() ?? services();
+          @if (observed.containers?.length) {
+            <div class="panel overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="muted"><tr><th>Service</th><th>Container state</th><th>Health</th></tr></thead>
+                <tbody>
+                  @for (service of observed.containers; track service.name) {
+                    <tr><td class="font-mono">{{ service.name }}</td><td>{{ service.state }}</td><td>{{ service.health || 'No container health check' }}</td></tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+            @if (observed.resources) { <h3 class="font-semibold">{{ runtime() ? 'Live resource usage' : 'Resource usage at verification' }}</h3><pre class="code-block">{{ observed.resources }}</pre> }
+          } @else { <p class="text-sm text-zinc-500">Resource usage and container health are recorded after Docker Compose starts the application.</p> }
+        }
+        @case ('Environment') {
+          <dl class="definition panel">
+            @for (name of environmentNames(row); track name) { <div><dt>{{ name }}</dt><dd>Configured value</dd></div> }
+            @for (ref of secretRefs(row); track ref[0]) { <div><dt>{{ ref[0] }}</dt><dd>{{ ref[1] }} · {{ row.secrets.includes(ref[1]) ? '••••••••' : 'Value required' }}</dd></div> }
+            @if (!environmentNames(row).length && !secretRefs(row).length) { <div><dt>Variables</dt><dd>No deployment variables configured.</dd></div> }
+          </dl>
+          <form class="panel space-y-3 p-4" (ngSubmit)="storeSecret(row)">
+            <h3 class="font-semibold">Store or rotate a secret</h3>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="field-label">Secret name<input class="field" name="secretName" autocomplete="off" [(ngModel)]="secretName" required /></label>
+              <label class="field-label">Secret value<input class="field" name="secretValue" type="password" autocomplete="new-password" [(ngModel)]="secretValue" required /></label>
+            </div>
+            <button type="submit" class="button primary" [disabled]="busy() || !secretName || !secretValue">Save encrypted secret</button>
+          </form>
+        }
+        @case ('History') {
+          <div class="panel overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="muted"><tr><th>Version / commit</th><th>Trigger</th><th>Created</th><th>Status</th><th>Duration</th><th>Evidence</th><th>Actions</th></tr></thead>
+              <tbody>
+                @for (entry of history(); track entry.id) {
+                  <tr>
+                    <td><code>{{ short(entry.id) }} / {{ short(entry.targetCommitSha) }}</code></td>
+                    <td>{{ entry.operation }} · {{ entry.trigger }}</td>
+                    <td class="whitespace-nowrap">{{ entry.createdAt | date:'short' }}</td>
+                    <td><span class="pill" [attr.data-tone]="tone(entry.status)">{{ label(entry.status) }}</span></td>
+                    <td>{{ duration(entry) }}</td>
+                    <td>
+                      <button class="link" type="button" (click)="openJob(entry, 'Verification')">{{ label(entry.verificationStatus) }}</button>
+                      @if (entry.applicationUrl) { <a class="link" [href]="entry.applicationUrl" target="_blank" rel="noopener noreferrer">App</a> }
+                      @if (entry.pullRequestUrl) { <a class="link" [href]="entry.pullRequestUrl" target="_blank" rel="noopener noreferrer">PR</a> }
+                    </td>
+                    <td class="flex flex-wrap gap-1.5">
+                      <button class="button small" type="button" (click)="openJob(entry, 'Logs')">Logs</button>
+                      @if (entry.planJson) { <button class="button small" type="button" (click)="openJob(entry, 'AI Analysis')">Plan</button> }
+                      @if (entry.verificationStatus === 'Healthy' && (entry.targetCommitSha !== c.currentCommitSha || c.status === 'Failed' || c.status === 'Unhealthy')) {
+                        <button class="button small" type="button" [disabled]="busy() || active(row.latest)" (click)="queue(row, 'Rollback', entry)">Rollback</button>
+                      }
+                      @if (entry.status === 'Failed') { <button class="button small" type="button" [disabled]="busy() || active(row.latest)" (click)="queue(row, 'Retry', entry)">Retry</button> }
+                    </td>
+                  </tr>
+                } @empty { <tr><td colspan="7" class="text-zinc-500">No jobs for this target.</td></tr> }
+              </tbody>
+            </table>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button class="button small" type="button" [disabled]="historyPage === 0" (click)="nextHistory(-1)">Previous</button>
+            <button class="button small" type="button" [disabled]="history().length < 20" (click)="nextHistory(1)">Next</button>
+          </div>
+        }
+        @case ('Logs') {
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-semibold">Build and runtime logs</h3>
+            <span class="text-xs text-zinc-500">{{ realtimeLabel() }}</span>
+          </div>
+          @if (job) { <div class="text-xs text-zinc-500">{{ job.operation }} · {{ short(job.targetCommitSha) }}</div> }
+          <pre class="code-block" aria-label="Deployment logs">{{ job?.logs || 'No logs recorded for this job.' }}</pre>
+        }
+        @case ('AI Analysis') {
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-semibold">Deployment plan</h3>
+            @if (job) { <span class="pill" [attr.data-tone]="tone(job.status)">{{ label(job.status) }}</span> }
+          </div>
+          @if (plan(); as p) {
+            <p class="text-sm">{{ p.architecture }}</p>
+            @if (job?.reviewSummary) { <p class="message">{{ job?.reviewSummary }}</p> }
+            @if (p.rootCause) { <p class="message">{{ p.rootCause }}</p> }
+            <dl class="definition panel">
+              <div><dt>Technology stack</dt><dd>{{ p.stack.join(', ') || '—' }}</dd></div>
+              <div><dt>Detected services</dt><dd>{{ p.services.join(', ') || '—' }}</dd></div>
+              <div><dt>Dependencies</dt><dd>{{ p.dependencies.join(', ') || '—' }}</dd></div>
+              <div><dt>Environment variables</dt><dd>{{ p.environmentVariables.join(', ') || 'None identified' }}</dd></div>
+              <div><dt>Existing deployment files</dt><dd>{{ p.existingFiles.join(', ') || 'None found' }}</dd></div>
+              <div><dt>Pinned commit</dt><dd><code class="break-all">{{ job?.targetCommitSha }}</code></dd></div>
+              @if (p.pages) { <div><dt>Static build</dt><dd>{{ p.pages.build }} · <code>{{ p.pages.directory }}/{{ p.pages.output }}</code></dd></div> }
+              @if (p.composeFile) { <div><dt>Compose file</dt><dd><code>{{ p.composeFile }}</code></dd></div> }
+            </dl>
+            @if (p.risks.length) {
+              <div class="panel p-3"><h3 class="font-semibold">Potential issues</h3>
+                <ul class="mt-2 list-disc space-y-1 pl-5">
+                  @for (risk of p.risks; track $index) { <li>{{ risk }}</li> }
+                </ul>
+              </div>
+            }
+            @if (p.requiresExplicitApproval) { <p class="message">Review the infrastructure or data changes before approving this plan.</p> }
+            @for (file of p.files; track file.path) {
+              <details class="panel p-3"><summary class="cursor-pointer font-mono text-xs">{{ file.path }}</summary><pre class="code-block mt-3">{{ file.content }}</pre></details>
+            } @empty { <p class="text-sm text-zinc-500">The plan reuses the existing deployment files.</p> }
+            @for (file of p.reusedFiles; track file.path) {
+              <details class="panel p-3"><summary class="cursor-pointer font-mono text-xs">{{ file.path }} · Reused</summary><pre class="code-block mt-3">{{ file.content }}</pre></details>
+            }
+            @if (job?.status === 'AwaitingApproval') {
+              <div class="flex flex-wrap gap-2">
+                <button class="button primary" type="button" [disabled]="busy() || !c.targetAuthorized" (click)="approve(job!, 'Approve')">Approve plan</button>
+                <button class="button" type="button" [disabled]="busy()" (click)="approve(job!, 'Reject')">Reject plan</button>
+                <button class="button" type="button" [disabled]="busy()" (click)="queue(row, 'Regenerate', job!)">Regenerate</button>
+              </div>
+            }
+          } @else {
+            <p class="text-sm text-zinc-500">{{ job?.errorMessage || (active(job) ? 'Waiting for an available DevOps worker and the repository analysis.' : 'Run analysis to inspect the repository and prepare a deployment plan.') }}</p>
+            @if (!active(row.latest)) { <button class="button primary" type="button" [disabled]="busy()" (click)="queue(row, 'Analyze')">Analyze repository</button> }
+          }
+        }
+        @case ('Verification') {
+          @if (job) {
+            <dl class="definition panel">
+              <div><dt>Build</dt><dd>{{ label(job.buildStatus) }}</dd></div>
+              <div><dt>Deployment</dt><dd>{{ label(job.deploymentStatus) }}</dd></div>
+              <div><dt>Application health</dt><dd><span class="pill" [attr.data-tone]="tone(job.verificationStatus)">{{ label(job.verificationStatus) }}</span></dd></div>
+              <div><dt>Atlas knowledge</dt><dd>{{ label(job.knowledgeStatus) }}
+                @if (job.knowledgePullRequestUrl) { <a class="link" [href]="job.knowledgePullRequestUrl" target="_blank" rel="noopener noreferrer">View PR</a> }
+                @if (job.knowledgeError) { <p class="text-xs text-zinc-500">{{ job.knowledgeError }}</p> }
+              </dd></div>
+            </dl>
+          }
+          @if (evidence().length) {
+            <div class="panel divide-y divide-zinc-200 dark:divide-zinc-800">
+              @for (check of evidence(); track $index) {
+                <div class="flex items-start gap-3 px-4 py-3">
+                  <span class="pill" [attr.data-tone]="check.passed ? 'good' : 'bad'">{{ check.passed ? 'Passed' : 'Failed' }}</span>
+                  <div><div class="font-semibold">{{ check.check }}</div><div class="text-xs text-zinc-500 break-all">{{ check.detail }}</div></div>
+                </div>
+              }
+            </div>
+          } @else { <p class="text-sm text-zinc-500">No verification evidence recorded for this job.</p> }
+        }
+      }
+    </div>
+  }
+</fc-detail-drawer>

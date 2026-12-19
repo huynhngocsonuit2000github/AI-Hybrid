@@ -5,6 +5,18 @@ namespace FactoryCentral.Infrastructure.Execution;
 
 public static class AgentVerification
 {
+    public const string EnvironmentBlocked = "environment_blocked";
+
+    public static bool IsEnvironmentFailure(WorkerResult result)
+    {
+        if (result.Success) return false;
+        var output = $"{result.Stdout}\n{result.Stderr}";
+        return output.Contains("RUNNER_VERIFICATION:environment_blocked", StringComparison.Ordinal) ||
+            output.Contains("NETSDK1045:", StringComparison.OrdinalIgnoreCase) ||
+            (output.Contains("You must install or update .NET to run this application", StringComparison.OrdinalIgnoreCase) &&
+             output.Contains("Framework:", StringComparison.OrdinalIgnoreCase));
+    }
+
     public static bool Supported(string? profile) => profile is null or "python-health";
 
     public const string PythonHealthContract = "The verification profile starts app.py with Python 3. " +

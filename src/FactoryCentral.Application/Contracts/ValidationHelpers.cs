@@ -24,7 +24,7 @@ public sealed record CredentialInputDto(string Name, string Username, string? To
 
 public static partial class RepositoryValidation
 {
-    public static RepositoryConfigDto Read(Guid id, RepositoryInputDto input)
+    public static RepositoryConfigDto Read(Guid id, RepositoryInputDto input, bool allowUnchangedExistingAuth = false)
     {
         var name = input.Name?.Trim() ?? "";
         var project = input.ProjectKey?.Trim().ToUpperInvariant() ?? "";
@@ -47,7 +47,7 @@ public static partial class RepositoryValidation
             throw new ArgumentException("Access mode must be public, authenticated_read, or authenticated_read_write.");
 
         var credentialId = input.CredentialId == Guid.Empty ? null : input.CredentialId;
-        if (accessMode != "public" && credentialId is null && string.IsNullOrEmpty(input.Token))
+        if (accessMode != "public" && credentialId is null && string.IsNullOrEmpty(input.Token) && !allowUnchangedExistingAuth)
             throw new ArgumentException("Select a GitHub credential for authenticated repository access.");
 
         var buildCmd = CleanCommand(input.BuildCommand, "Build command");
@@ -58,7 +58,7 @@ public static partial class RepositoryValidation
         var prefProv = string.IsNullOrWhiteSpace(input.PreferredProvider) ? null : input.PreferredProvider.Trim().ToLowerInvariant();
         if (prefProv is not (null or "agy" or "codex"))
             throw new ArgumentException("Preferred provider must be 'agy' or 'codex'.");
-        var maxConc = Math.Clamp(input.MaxConcurrency ?? 2, 1, 16);
+        var maxConc = Math.Clamp(input.MaxConcurrency ?? 0, 0, 32);
 
         return new(id, name, $"https://github.com/{match.Groups[1]}/{match.Groups[2]}.git",
             branch, project, false, credentialId, null, accessMode, buildCmd, testCmd,

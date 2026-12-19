@@ -8,6 +8,7 @@ public sealed class FactoryVaultRegistry
     public SecretVault RepositoryTokens { get; }
     public SecretVault WorkerSshKeys { get; }
     public SecretVault SystemSecrets { get; }
+    internal SecretVault? PreviousSystemSecrets { get; }
 
     public FactoryVaultRegistry(IConfiguration configuration)
     {
@@ -29,5 +30,8 @@ public sealed class FactoryVaultRegistry
         RepositoryTokens = new SecretVault(effectiveWorkerKey, "Runner GitHub tokens");
         WorkerSshKeys = new SecretVault(effectiveWorkerKey, "Runner worker SSH keys");
         SystemSecrets = new SecretVault(effectiveSysKey, "Factory Central system secrets");
+        // Before a separate system key is configured, system secrets use the credential key.
+        if (!string.Equals(effectiveSysKey, effectiveCredKey, StringComparison.Ordinal))
+            PreviousSystemSecrets = new SecretVault(effectiveCredKey, "Factory Central system secrets");
     }
 }

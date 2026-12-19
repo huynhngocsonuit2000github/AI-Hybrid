@@ -39,11 +39,11 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
             <div class="mt-2 flex items-baseline justify-between gap-2">
               <span class="text-2xl font-semibold font-mono">{{ d.workers.running }} / {{ d.workers.totalManaged }}</span>
               <fc-status-badge
-                [status]="d.workers.running === 0 ? 'Stopped' : (d.workers.authenticated > 0 ? 'Running' : 'Warning')"
-                [label]="d.workers.running === 0 ? 'Offline' : (d.workers.authenticated > 0 ? 'Auth Ready' : 'Auth Unknown')">
+                [status]="d.workers.running === 0 ? 'Stopped' : (d.workers.busy > 0 ? 'Coding' : (d.workers.free > 0 ? 'Ready' : 'Warning'))"
+                [label]="d.workers.running === 0 ? 'Offline' : ((d.workers.busy ?? 0) + ' Busy · ' + (d.workers.free ?? 0) + ' Free')">
               </fc-status-badge>
             </div>
-            <div class="mt-2 text-xs text-zinc-500">Authenticated: {{ d.workers.authenticated }} · Unknown Auth: {{ d.workers.authUnknown ?? (d.workers.totalManaged - d.workers.authenticated) }} · Pool: {{ d.workers.inPool }}</div>
+            <div class="mt-2 text-xs text-zinc-500">Busy: {{ d.workers.busy ?? 0 }} · Free: {{ d.workers.free ?? 0 }} · Auth: {{ d.workers.authenticated }}/{{ d.workers.totalManaged }} · Pool: {{ d.workers.inPool }}</div>
           </a>
 
           <a routerLink="/control-center/queue" class="p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 hover:border-zinc-400 dark:hover:border-zinc-600 block">
@@ -82,6 +82,85 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
           </a>
         </div>
 
+        <!-- Execution Capacity & Utilization Dashboard -->
+        @if (d.executionDashboard; as ed) {
+          <div class="p-5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-500">Execution Capacity &amp; Utilization</h2>
+                <p class="text-xs text-zinc-500 mt-0.5">Work-conserving scheduler capacity, queue readiness, and explicit per-worker status.</p>
+              </div>
+              <div class="flex items-center gap-2 text-xs font-mono">
+                <fc-status-badge [status]="ed.concurrencyMode === 'Auto' ? 'Ready' : 'Running'"
+                                 [label]="'Concurrency: ' + ed.concurrencyMode + ' (' + ed.effectiveConcurrencyLimit + (ed.configuredConcurrencyLimit && ed.concurrencyMode !== 'Auto' ? '/' + ed.configuredConcurrencyLimit : '') + ')'">
+                </fc-status-badge>
+                <a routerLink="/settings/general" class="text-zinc-500 hover:underline font-sans">Configure →</a>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-9 gap-2.5 text-xs">
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Total Workers</div>
+                <div class="text-xl font-mono font-semibold mt-1">{{ ed.totalWorkers }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Eligible Workers</div>
+                <div class="text-xl font-mono font-semibold mt-1 text-emerald-600">{{ ed.eligibleWorkers }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Busy Workers</div>
+                <div class="text-xl font-mono font-semibold mt-1 text-sky-600">{{ ed.busyWorkers }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Idle Eligible</div>
+                <div class="text-xl font-mono font-semibold mt-1">{{ ed.idleEligibleWorkers }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Unavailable</div>
+                <div class="text-xl font-mono font-semibold mt-1 text-amber-600">{{ ed.unavailableWorkers }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Runnable Tasks</div>
+                <div class="text-xl font-mono font-semibold mt-1 text-emerald-600">{{ ed.runnableTasks }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Dep. Blocked</div>
+                <div class="text-xl font-mono font-semibold mt-1 text-rose-600">{{ ed.dependencyBlockedTasks }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Effective Limit</div>
+                <div class="text-xl font-mono font-semibold mt-1">{{ ed.effectiveConcurrencyLimit }}</div>
+              </div>
+              <div class="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                <div class="text-[10px] uppercase text-zinc-500">Utilization</div>
+                <div class="text-xl font-mono font-semibold mt-1">{{ ed.workerUtilizationPercent | number:'1.0-1' }}%</div>
+              </div>
+            </div>
+
+            @if (ed.workerStatuses?.length > 0) {
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                @for (ws of ed.workerStatuses; track ws.workerId) {
+                  <div class="p-2.5 rounded border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <a [routerLink]="['/workers/instances', ws.workerId]" class="font-medium hover:underline">{{ ws.displayName }}</a>
+                      <div class="text-[11px] text-zinc-500 truncate">
+                        @if (ws.status === 'Busy') {
+                          Executing {{ ws.activeIssueKey }} ({{ ws.activeExecutionType }})
+                        } @else {
+                          {{ ws.idleReason || ws.idleCategory }}
+                        }
+                      </div>
+                    </div>
+                    <fc-status-badge [status]="ws.status === 'Busy' ? 'Coding' : (ws.status === 'Idle' ? 'Ready' : 'Warning')"
+                                     [label]="ws.status === 'Busy' ? 'Busy' : (ws.idleCategory || ws.status)">
+                    </fc-status-badge>
+                  </div>
+                }
+              </div>
+            }
+          </div>
+        }
+
         <!-- Combined System Health & Host Resources -->
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 text-sm">
           <div class="p-5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-3">
@@ -117,6 +196,24 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
           </div>
         </div>
 
+        <!-- Canonical Pipeline Quality Stages -->
+        @if (qgOverview(); as qg) {
+          <div class="p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 space-y-3">
+            <div class="flex items-center justify-between">
+              <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500">Quality Gate Pipeline Stages</div>
+              <a routerLink="/control-center/executions" class="text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100">Inspect Tickets &amp; Screenshots →</a>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+              @for (stage of stageKeys; track stage) {
+                <div class="p-2.5 rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40">
+                  <div class="text-[10px] text-zinc-500 truncate" [title]="stage">{{ stage }}</div>
+                  <div class="text-lg font-mono font-semibold mt-0.5">{{ qg.stageCounts?.[stage] ?? 0 }}</div>
+                </div>
+              }
+            </div>
+          </div>
+        }
+
         <!-- Recent Events -->
         <div class="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 overflow-hidden">
           <div class="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
@@ -151,8 +248,19 @@ export class OverviewDashboardComponent implements OnInit, OnDestroy {
   private sub?: Subscription;
 
   readonly data = signal<any>(null);
+  readonly qgOverview = signal<any>(null);
   readonly loading = signal(false);
   readonly error = signal('');
+  readonly stageKeys = [
+    'Coding',
+    'Build Verification',
+    'Functional QA',
+    'Visual QA',
+    'Fixing',
+    'Ready for Merge',
+    'Deployed and Verified',
+    'Blocked'
+  ];
 
   ngOnInit() {
     this.load();
@@ -167,7 +275,12 @@ export class OverviewDashboardComponent implements OnInit, OnDestroy {
     this.loading.set(true);
     this.error.set('');
     try {
-      this.data.set(await this.api.getOverview());
+      const [overview, qg] = await Promise.all([
+        this.api.getOverview(),
+        this.api.getQualityGatesOverview().catch(() => null)
+      ]);
+      this.data.set(overview);
+      this.qgOverview.set(qg);
     } catch (err: any) {
       this.error.set(err?.error?.error || err?.message || 'Failed loading overview');
     } finally {

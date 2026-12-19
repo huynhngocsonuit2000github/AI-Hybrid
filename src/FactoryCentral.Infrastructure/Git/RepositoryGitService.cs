@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using FactoryCentral.Application.Contracts;
 using FactoryCentral.Infrastructure.Connectivity;
+using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.ControlCenter;
 using FactoryCentral.Infrastructure.GitHub;
 using FactoryCentral.Infrastructure.Security;
@@ -348,37 +350,323 @@ public sealed class RepositoryGitService
         }
     }
 
+    public async Task<(bool Success, string SyncState, string[] ConflictingFiles, string? MergeMessage, WorkerResult Result)>
+        SyncWithBaseBeforePushAsync(
+            StoredRepositoryRef stored,
+            StoredWorkerRef worker,
+            string checkoutPath,
+            string expectedBranch,
+            string baseBranch,
+            CancellationToken cancellation)
+    {
+        var repository = stored.Config;
+        var timer = Stopwatch.StartNew();
+        var (token, username, err) = ResolveToken(stored);
+        if (repository.AccessMode != "authenticated_read_write" && repository.AccessMode != "public" && (err is not null || token is null))
+            return (false, "error", [], null, new(false, "not_attempted", "", "", null, 0, err ?? "Missing GitHub credential."));
+
+        var isolatedDir = CreateIsolatedTempDir("runner-base-sync-");
+        var remoteBundle = $"/tmp/runner-base-{Guid.NewGuid():N}.bundle";
+        try
+        {
+            var bareDir = Path.Combine(isolatedDir, "isolated.git");
+            var localBundle = Path.Combine(isolatedDir, "base.bundle");
+            var initRes = await RunLocalGit(["init", "--bare", "--template=", bareDir], null, null, null, cancellation);
+            if (!initRes.Success)
+                return (false, "error", [], null, new(false, "not_attempted", "", initRes.Stderr, initRes.ExitCode,
+                    timer.ElapsedMilliseconds, "Runner failed to initialize isolated Git repository for base sync."));
+
+            var auth = string.IsNullOrEmpty(token) ? null : EncodeBasicAuth(username ?? "x-access-token", token);
+            var fetchRes = await RunLocalGit([
+                "fetch", "--no-tags", "--no-recurse-submodules", "--",
+                repository.Url,
+                $"refs/heads/{baseBranch}:refs/heads/{baseBranch}"
+            ], bareDir, auth, token, cancellation);
+            if (!fetchRes.Success)
+                return (false, "error", [], null, new(false, "not_attempted", "", fetchRes.Stderr, fetchRes.ExitCode,
+                    timer.ElapsedMilliseconds, $"Could not fetch latest '{baseBranch}' from GitHub before push."));
+
+            var bundleRes = await RunLocalGit([
+                "bundle", "create", localBundle, $"refs/heads/{baseBranch}"
+            ], bareDir, null, null, cancellation);
+            if (!bundleRes.Success)
+                return (false, "error", [], null, new(false, "not_attempted", "", bundleRes.Stderr, bundleRes.ExitCode,
+                    timer.ElapsedMilliseconds, $"Could not pack latest '{baseBranch}' bundle."));
+
+            var bundleBytes = await File.ReadAllBytesAsync(localBundle, cancellation);
+            var uploadRes = await ssh.Publish(worker, remoteBundle, bundleBytes, timeout, cancellation);
+            if (!uploadRes.Success)
+                return (false, "error", [], null, uploadRes with { DurationMs = timer.ElapsedMilliseconds });
+
+            var gitUser = "Runner";
+            if (repository.CredentialId is { } cid && store.GetCredential(cid) is { } cred)
+                gitUser = cred.Username;
+            var gitEmail = $"{gitUser}@users.noreply.github.com";
+
+            var cmd = "set -- " + string.Join(" ", new[] { checkoutPath, repository.Url, expectedBranch, baseBranch, remoteBundle, gitUser, gitEmail }.Select(Quote))
+                + "\n" + SyncBaseMergeScript.ReplaceLineEndings("\n");
+            var syncRes = await ssh.RunGit(worker, cmd, "", null, timeout, cancellation);
+            if (!syncRes.Success)
+                return (false, "error", [], null, syncRes with { DurationMs = timer.ElapsedMilliseconds, Message = syncRes.Message });
+
+            var state = ExtractLineValue(syncRes.Stdout, "RUNNER_SYNC_STATE:") ?? "error";
+            var conflicts = ExtractBlock(syncRes.Stdout, "RUNNER_CONFLICT_FILES_START", "RUNNER_CONFLICT_FILES_END")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            return (state is "up_to_date" or "merged_clean" or "conflicted", state, conflicts,
+                syncRes.Message, syncRes with { DurationMs = timer.ElapsedMilliseconds });
+        }
+        finally
+        {
+            TryDeleteDirectory(isolatedDir);
+        }
+    }
+
     public async Task<(bool Passed, string BuildStatus, string TestStatus, string Message)> RunVerificationChecks(
         StoredRepositoryRef stored, StoredWorkerRef worker, string checkoutPath, CancellationToken cancellation)
     {
+        var (passed, buildStatus, testStatus, message, _, _) = await RunBuildAndTestChecksAsync(
+            stored.Config, worker, checkoutPath, cancellation);
+        return (passed, buildStatus, testStatus, message);
+    }
+
+    public async Task<WorkerResult> RunVerificationChecksAsWorkerResult(
+        StoredRepositoryRef stored, StoredWorkerRef worker, string checkoutPath, CancellationToken cancellation)
+    {
+        var (passed, buildStatus, testStatus, message, output, failedStepOutput) = await RunBuildAndTestChecksAsync(
+            stored.Config, worker, checkoutPath, cancellation);
+        var outcome = AgentVerification.EnvironmentBlocked == buildStatus || AgentVerification.EnvironmentBlocked == testStatus
+            ? AgentVerification.EnvironmentBlocked
+            : passed ? "ok" : "failed";
+        return new WorkerResult(passed, outcome, output, passed ? "" : (failedStepOutput ?? output),
+            passed ? 0 : 1, 0, $"{message} (build: {buildStatus}, test: {testStatus})");
+    }
+
+    public async Task<WorkerResult> VerifyPreCommitAsync(
+        StoredRepositoryRef stored, StoredWorkerRef worker, string checkoutPath, string? expectedBranch,
+        CancellationToken cancellation, bool allowMergeHead = false)
+    {
         var repository = stored.Config;
-        var buildStatus = string.IsNullOrWhiteSpace(repository.BuildCommand) ? "not_configured" : "pending";
-        var testStatus = string.IsNullOrWhiteSpace(repository.TestCommand) ? "not_configured" : "pending";
+        var preArgs = new[] { checkoutPath, repository.Url, repository.DefaultBranch, expectedBranch ?? "", checkoutPath, allowMergeHead ? "1" : "0" };
+        var preCmd = "set -- " + string.Join(" ", preArgs.Select(Quote)) + "\n" + PreCommitCheckScript.ReplaceLineEndings("\n");
+        var preRes = await ssh.RunGit(worker, preCmd, "", null, timeout, cancellation);
+        if (preRes.Success)
+            return preRes;
+        var detail = ExtractFailureExcerpt(preRes.Stderr, preRes.Stdout, preRes.Message, 1500);
+        if (detail.Contains("No changed or untracked files to commit.", StringComparison.OrdinalIgnoreCase) && allowMergeHead)
+            return new WorkerResult(true, preRes.SshStatus, preRes.Stdout, "", 0, preRes.DurationMs, "Merge checkout clean.");
+        var msg = string.IsNullOrWhiteSpace(detail)
+            ? "Pre-commit check failed."
+            : $"Pre-commit check failed ({detail}).";
+        return preRes with { Message = msg, Stderr = string.IsNullOrWhiteSpace(preRes.Stderr) ? detail : preRes.Stderr };
+    }
 
-        if (!string.IsNullOrWhiteSpace(repository.BuildCommand))
+    private async Task<(bool Passed, string BuildStatus, string TestStatus, string Message, string Output, string? FailedStepOutput)> RunBuildAndTestChecksAsync(
+        RepositoryConfigDto repository, StoredWorkerRef worker, string checkoutPath, CancellationToken cancellation)
+    {
+        var logs = new StringBuilder();
+        var hasExplicitBuild = !string.IsNullOrWhiteSpace(repository.BuildCommand);
+        var hasExplicitTest = !string.IsNullOrWhiteSpace(repository.TestCommand);
+        var buildCmd = hasExplicitBuild ? repository.BuildCommand! : AutoBuildScript.ReplaceLineEndings("\n");
+
+        var buildRes = await ssh.Run(worker, buildCmd, checkoutPath, timeout, cancellation);
+        var buildLabel = hasExplicitBuild ? repository.BuildCommand! : "auto-detected build";
+        logs.AppendLine($"Build check ({buildLabel}): {(buildRes.Success ? "PASSED" : "FAILED")}");
+        if (!string.IsNullOrWhiteSpace(buildRes.Stdout)) logs.AppendLine(buildRes.Stdout);
+        if (!string.IsNullOrWhiteSpace(buildRes.Stderr)) logs.AppendLine(buildRes.Stderr);
+        if (!buildRes.Success)
         {
-            var buildRes = await ssh.Run(worker, repository.BuildCommand, checkoutPath, timeout, cancellation);
-            if (!buildRes.Success)
+            var testStatusOnFail = hasExplicitTest ? "not_run" : "not_configured";
+            var detail = ExtractFailureExcerpt(buildRes.Stdout, buildRes.Stderr, buildRes.Message, 2500);
+            var status = AgentVerification.IsEnvironmentFailure(buildRes) ? AgentVerification.EnvironmentBlocked : "failed";
+            var failedStep = CombineStreams(buildRes.Stdout, buildRes.Stderr) ?? buildRes.Message;
+            return (false, status, testStatusOnFail, $"Build verification failed ({status}): {detail}", logs.ToString().TrimEnd(), failedStep);
+        }
+        var buildStatus = !hasExplicitBuild && buildRes.Stdout.Contains("RUNNER_VERIFICATION:not_applicable", StringComparison.Ordinal)
+            ? "not_applicable"
+            : "passed";
+
+        var testStatus = "not_configured";
+        var testCmd = hasExplicitTest ? repository.TestCommand! : AutoTestScript.ReplaceLineEndings("\n");
+        var testLabel = hasExplicitTest ? repository.TestCommand! : "auto-detected test";
+        var testRes = await ssh.Run(worker, testCmd, checkoutPath, Math.Max(timeout, 240), cancellation);
+        logs.AppendLine($"Test check ({testLabel}): {(testRes.Success ? "PASSED" : "FAILED")}");
+        if (!string.IsNullOrWhiteSpace(testRes.Stdout)) logs.AppendLine(testRes.Stdout);
+        if (!string.IsNullOrWhiteSpace(testRes.Stderr)) logs.AppendLine(testRes.Stderr);
+        if (!testRes.Success)
+        {
+            var detail = ExtractFailureExcerpt(testRes.Stdout, testRes.Stderr, testRes.Message, 2500);
+            var status = AgentVerification.IsEnvironmentFailure(testRes) ? AgentVerification.EnvironmentBlocked : "failed";
+            var failedStep = CombineStreams(testRes.Stdout, testRes.Stderr) ?? testRes.Message;
+            return (false, buildStatus, status, $"Test verification failed ({status}): {detail}", logs.ToString().TrimEnd(), failedStep);
+        }
+        testStatus = !hasExplicitTest && testRes.Stdout.Contains("RUNNER_VERIFICATION:not_applicable", StringComparison.Ordinal)
+            ? "not_applicable"
+            : "passed";
+
+        return (true, buildStatus, testStatus, "Verification checks passed.", logs.ToString().TrimEnd(), null);
+    }
+
+    private static string? CombineStreams(string? stdout, string? stderr)
+    {
+        var combined = string.Join("\n", new[] { stdout?.Trim(), stderr?.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        return string.IsNullOrWhiteSpace(combined) ? null : combined;
+    }
+
+    private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
+    private static readonly Regex KarmaSuccessLineRegex = new(@":\s*Executed\s+\d+\s+of\s+\d+\s+SUCCESS\b", RegexOptions.Compiled);
+    private static readonly Regex ProgressBarLineRegex = new(@"^\|\s*[■ ]*\|\s*\d+%\s+of\b", RegexOptions.Compiled);
+    private static readonly Regex RootCauseLineRegex = new(
+        @"(?:\bError Message:|^\s*Error:\s|\b[A-Za-z0-9_.]+Exception\b|\bExpected\s|\bAssertionError\b|\berror\s+(?:CS|TS|MSB)\d+|\bERROR\b(?=:|\s+\[)|\b(?:SyntaxError|TypeError|ReferenceError)\b|\bUnhandled\b|\bnpm error\b|Sensitive file or secret detected:|RUNNER_VERIFICATION:)",
+        RegexOptions.Compiled);
+    private static readonly Regex FailureLineRegex = new(
+        @"(?:\bFAILED\b|\[FAIL\]|^\s*FAIL\b|\bFailed!|^\s*Failed\s+\S|\bTest Run Failed\b)",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Strips ANSI/progress noise and prioritizes root-cause diagnostics, failure blocks, and the tail.
+    /// </summary>
+    public static string ExtractFailureExcerpt(string? stdout, string? stderr, string fallback, int maxChars = 1500)
+    {
+        var combined = CombineStreams(stdout, stderr);
+        if (string.IsNullOrWhiteSpace(combined))
+            return fallback;
+
+        var normalized = AnsiEscapeRegex.Replace(combined, string.Empty)
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n');
+        var rawLines = normalized.Split('\n');
+        var lines = rawLines
+            .Select(l => l.TrimEnd())
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Where(l => !KarmaSuccessLineRegex.IsMatch(l) && !ProgressBarLineRegex.IsMatch(l))
+            .ToList();
+
+        if (lines.Count == 0)
+            lines = rawLines.Select(l => l.TrimEnd()).Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+        if (lines.Count == 0)
+            return fallback;
+
+        var cleaned = string.Join("\n", lines);
+        if (cleaned.Length <= maxChars)
+            return cleaned;
+
+        var selectedIndices = new SortedSet<int>();
+        var estimatedChars = 0;
+
+        void AddRange(int start, int end, int charLimit)
+        {
+            for (var j = Math.Max(0, start); j <= Math.Min(lines.Count - 1, end); j++)
             {
-                buildStatus = "failed";
-                if (!string.IsNullOrWhiteSpace(repository.TestCommand)) testStatus = "not_run";
-                return (false, buildStatus, testStatus, $"Build command failed: {buildRes.Message}");
+                if (selectedIndices.Contains(j)) continue;
+                var lineCost = lines[j].Length + 1;
+                if (estimatedChars + lineCost > charLimit && selectedIndices.Count > 0)
+                    return;
+                selectedIndices.Add(j);
+                estimatedChars += lineCost;
             }
-            buildStatus = "passed";
         }
 
-        if (!string.IsNullOrWhiteSpace(repository.TestCommand))
+        // Priority 1: Root-cause exception / compiler error / security check lines (never crowded out by [FAIL] test lists).
+        var rootCauseBudget = (int)(maxChars * 0.7);
+        for (var i = 0; i < lines.Count && estimatedChars < rootCauseBudget; i++)
         {
-            var testRes = await ssh.Run(worker, repository.TestCommand, checkoutPath, timeout, cancellation);
-            if (!testRes.Success)
-            {
-                testStatus = "failed";
-                return (false, buildStatus, testStatus, $"Test command failed: {testRes.Message}");
-            }
-            testStatus = "passed";
+            if (RootCauseLineRegex.IsMatch(lines[i]))
+                AddRange(i - 2, i + 6, rootCauseBudget);
         }
 
-        return (true, buildStatus, testStatus, "Verification checks passed.");
+        // Priority 2: Final summary tail lines.
+        AddRange(lines.Count - 6, lines.Count - 1, (int)(maxChars * 0.85));
+
+        // Priority 3: General failure markers until maxChars is reached.
+        for (var i = 0; i < lines.Count && estimatedChars < maxChars; i++)
+        {
+            if (FailureLineRegex.IsMatch(lines[i]))
+                AddRange(i - 1, i + 4, maxChars);
+        }
+
+        if (selectedIndices.Count == 0)
+            return cleaned[^maxChars..];
+
+        var sb = new StringBuilder();
+        var prev = -2;
+        foreach (var idx in selectedIndices)
+        {
+            if (prev >= 0 && idx > prev + 1 && sb.Length > 0)
+                sb.AppendLine("...");
+            if (sb.Length + lines[idx].Length + 1 > maxChars)
+                break;
+            sb.AppendLine(lines[idx]);
+            prev = idx;
+        }
+
+        var result = sb.ToString().TrimEnd();
+        return result.Length <= maxChars ? result : result[..maxChars];
+    }
+
+    private static readonly HashSet<string> SafeNpmrcKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "legacy-peer-deps", "strict-peer-deps", "engine-strict", "save-exact", "fund", "audit",
+        "audit-level", "loglevel", "prefer-offline", "offline", "package-lock", "auto-install-peers",
+        "shamefully-hoist", "node-linker", "public-hoist-pattern", "fetch-retries",
+        "fetch-retry-mintimeout", "fetch-retry-maxtimeout", "maxsockets", "progress", "color"
+    };
+
+    private static readonly Regex UnsafeNpmrcValueOrSecretRegex = new(
+        @"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|\$\{|http://|://[^/]*@)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex SafeNpmrcValueRegex = new(
+        @"^(true|false|[0-9]+|warn|error|info|silent|notice|http|silly|low|moderate|high|critical|hoisted|isolated|pnp|\*?)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    public static (bool IsSafe, string? Reason) ValidateProjectNpmrc(string? content)
+    {
+        if (content is null) return (false, "Missing .npmrc content.");
+        if (Encoding.UTF8.GetByteCount(content) > 65536) return (false, ".npmrc exceeds maximum allowed size.");
+        if (UnsafeNpmrcValueOrSecretRegex.IsMatch(content))
+            return (false, "Detected secret, variable interpolation, insecure HTTP URL, or embedded credentials.");
+
+        foreach (var rawLine in content.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';'))
+                continue;
+
+            var eq = line.IndexOf('=');
+            var key = (eq >= 0 ? line[..eq] : line).Trim();
+            var value = (eq >= 0 ? line[(eq + 1)..] : string.Empty).Trim();
+
+            if (key.StartsWith("//", StringComparison.Ordinal) || key.StartsWith('@') ||
+                key.Contains("auth", StringComparison.OrdinalIgnoreCase) ||
+                key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                key.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+                key.Contains("passwd", StringComparison.OrdinalIgnoreCase) ||
+                key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                key.Contains("credential", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"Disallowed authentication or credential key '{key}' in .npmrc.");
+            }
+
+            if (string.Equals(key, "registry", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!value.Equals("https://registry.npmjs.org", StringComparison.OrdinalIgnoreCase) &&
+                    !value.Equals("https://registry.npmjs.org/", StringComparison.OrdinalIgnoreCase) &&
+                    !value.Equals("https://registry.yarnpkg.com", StringComparison.OrdinalIgnoreCase) &&
+                    !value.Equals("https://registry.yarnpkg.com/", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, $"Untrusted npm registry '{value}' in .npmrc.");
+                }
+                continue;
+            }
+
+            if (!SafeNpmrcKeys.Contains(key))
+                return (false, $"Disallowed or unsafe npm config key '{key}' in .npmrc.");
+
+            if (!string.IsNullOrEmpty(value) && !SafeNpmrcValueRegex.IsMatch(value))
+                return (false, $"Unsafe value for '{key}' in .npmrc.");
+        }
+
+        return (true, null);
     }
 
     public async Task<(bool Clean, string Message)> VerifyNoConflictMarkers(
@@ -681,7 +969,11 @@ public sealed class RepositoryGitService
         var path = ComputePathFromStdout(basePath, alternate, ref preRes);
         if (!preRes.Success)
         {
-            var failed = preRes.ExitCode.HasValue ? preRes with { Message = "Pre-commit check failed. Uncommitted changes were preserved." } : preRes;
+            var preDetail = ExtractFailureExcerpt(preRes.Stderr, preRes.Stdout, string.Empty, 500);
+            var msg = string.IsNullOrWhiteSpace(preDetail)
+                ? "Pre-commit check failed. Uncommitted changes were preserved."
+                : $"Pre-commit check failed ({preDetail}). Uncommitted changes were preserved.";
+            var failed = preRes.ExitCode.HasValue ? preRes with { Message = msg } : preRes;
             return new(path, failed);
         }
 
@@ -694,43 +986,17 @@ public sealed class RepositoryGitService
         }
 
         var logs = new StringBuilder();
-        var buildStatus = "not_configured";
-        var testStatus = "not_configured";
-
-        // Step 3: Run configured build and test commands inside the worker checkout.
-        if (!string.IsNullOrWhiteSpace(repository.BuildCommand))
+        // Step 3: Run configured or auto-detected build and test checks inside the worker checkout.
+        var (checksPassed, buildStatus, testStatus, checkMessage, checkOutput, _) = await RunBuildAndTestChecksAsync(
+            repository, worker, path, cancellation);
+        if (!string.IsNullOrWhiteSpace(checkOutput))
+            logs.AppendLine(checkOutput);
+        if (!checksPassed)
         {
-            var buildRes = await ssh.Run(worker, repository.BuildCommand, path, timeout, cancellation);
-            logs.AppendLine($"Build command ({repository.BuildCommand}): {(buildRes.Success ? "PASSED" : "FAILED")}");
-            if (!string.IsNullOrWhiteSpace(buildRes.Stdout)) logs.AppendLine(buildRes.Stdout);
-            if (!string.IsNullOrWhiteSpace(buildRes.Stderr)) logs.AppendLine(buildRes.Stderr);
-            if (!buildRes.Success)
-            {
-                buildStatus = "failed";
-                testStatus = string.IsNullOrWhiteSpace(repository.TestCommand) ? "not_configured" : "not_run";
-                return new(path, new(false, buildRes.SshStatus, logs.ToString().TrimEnd(), buildRes.Stderr,
-                    buildRes.ExitCode, timer.ElapsedMilliseconds,
-                    "Build command failed. Commit aborted and uncommitted changes were preserved."),
-                    BuildStatus: buildStatus, TestStatus: testStatus, EffectiveBranch: currentBranch);
-            }
-            buildStatus = "passed";
-        }
-
-        if (!string.IsNullOrWhiteSpace(repository.TestCommand))
-        {
-            var testRes = await ssh.Run(worker, repository.TestCommand, path, timeout, cancellation);
-            logs.AppendLine($"Test command ({repository.TestCommand}): {(testRes.Success ? "PASSED" : "FAILED")}");
-            if (!string.IsNullOrWhiteSpace(testRes.Stdout)) logs.AppendLine(testRes.Stdout);
-            if (!string.IsNullOrWhiteSpace(testRes.Stderr)) logs.AppendLine(testRes.Stderr);
-            if (!testRes.Success)
-            {
-                testStatus = "failed";
-                return new(path, new(false, testRes.SshStatus, logs.ToString().TrimEnd(), testRes.Stderr,
-                    testRes.ExitCode, timer.ElapsedMilliseconds,
-                    "Test command failed. Commit aborted and uncommitted changes were preserved."),
-                    BuildStatus: buildStatus, TestStatus: testStatus, EffectiveBranch: currentBranch);
-            }
-            testStatus = "passed";
+            return new(path, new(false, "ok", logs.ToString().TrimEnd(), checkMessage,
+                1, timer.ElapsedMilliseconds,
+                $"{checkMessage} Commit aborted and uncommitted changes were preserved."),
+                BuildStatus: buildStatus, TestStatus: testStatus, EffectiveBranch: currentBranch);
         }
 
         // Step 4: Create commit with explicit commit message (pass message via stdin, never shell interpolation).
@@ -1179,6 +1445,21 @@ public sealed class RepositoryGitService
             changes=$(g -c core.quotePath=false status --porcelain=v1 --untracked-files=all)
             [ -z "$changes" ] || die "Working tree has changes. Commit or stash them manually before continuing."
         }
+        prepare_or_require_clean() {
+            if [ "$op" = prepare ]; then
+                case "$path" in
+                    *--jira-*|*--pr-*|*--review-*|*--conflict-*)
+                        for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer; do
+                            rm -rf "$path/.git/$state" 2>/dev/null || true
+                        done
+                        g reset --hard -q
+                        g clean -fdq
+                        return 0
+                        ;;
+                esac
+            fi
+            require_clean
+        }
         """;
 
     private const string WorkerScript = CommonWorkerPrelude + "\n" + """
@@ -1281,7 +1562,7 @@ public sealed class RepositoryGitService
                 ;;
             branch|prepare)
                 git_safe check-ref-format "refs/heads/$branch" || die "Invalid branch name."
-                require_clean
+                prepare_or_require_clean
                 fetch_default
                 if g show-ref --verify --quiet "refs/heads/$branch"; then
                     if [ "$op" = prepare ] && g merge-base --is-ancestor "refs/heads/$branch" "refs/remotes/origin/$default"; then
@@ -1347,7 +1628,7 @@ public sealed class RepositoryGitService
                 ;;
             branch|prepare)
                 git_safe check-ref-format "refs/heads/$branch" || die "Invalid branch name."
-                require_clean
+                prepare_or_require_clean
                 fetch_from_bundle
                 if g show-ref --verify --quiet "refs/heads/$branch"; then
                     if [ "$op" = prepare ] && g merge-base --is-ancestor "refs/heads/$branch" "refs/remotes/origin/$default"; then
@@ -1435,12 +1716,61 @@ public sealed class RepositoryGitService
         old_ifs=$IFS
         IFS='
         '
+        validate_npmrc() {
+            npmrc_file=$1
+            [ -f "$npmrc_file" ] && [ ! -L "$npmrc_file" ] || return 1
+            npmrc_size=$(wc -c < "$npmrc_file" 2>/dev/null || printf 999999)
+            [ "$npmrc_size" -le 65536 ] || return 1
+            if grep -Eq '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|sk-(proj-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}' -- "$npmrc_file" 2>/dev/null; then
+                return 1
+            fi
+            awk '
+            BEGIN { bad = 0 }
+            {
+                sub(/\r$/, "")
+                gsub(/^[ \t]+|[ \t]+$/, "")
+                if ($0 == "" || $0 ~ /^[#;]/) next
+                if ($0 ~ /\$\{/ || $0 ~ /http:\/\// || $0 ~ /:\/\/[^\/]*@/) { bad = 1; exit }
+                idx = index($0, "=")
+                if (idx > 0) {
+                    k = tolower(substr($0, 1, idx - 1))
+                    v = substr($0, idx + 1)
+                    gsub(/^[ \t]+|[ \t]+$/, "", k)
+                    gsub(/^[ \t]+|[ \t]+$/, "", v)
+                } else {
+                    k = tolower($0)
+                    v = ""
+                }
+                if (k ~ /^(\/\/|@|.*auth|.*token|.*password|.*passwd|.*secret|.*credential|username|email|cert|key|ca|proxy|script-shell|onload-script|browser|editor|strict-ssl)/) {
+                    bad = 1; exit
+                }
+                if (k == "registry") {
+                    if (v !~ /^https:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/) { bad = 1; exit }
+                } else if (k !~ /^(legacy-peer-deps|strict-peer-deps|engine-strict|save-exact|fund|audit|audit-level|loglevel|prefer-offline|offline|package-lock|auto-install-peers|shamefully-hoist|node-linker|public-hoist-pattern|fetch-retries|fetch-retry-mintimeout|fetch-retry-maxtimeout|maxsockets|progress|color)$/) {
+                    bad = 1; exit
+                }
+                if (k != "registry" && v !~ /^(true|false|[0-9]+|warn|error|info|silent|notice|http|silly|low|moderate|high|critical|hoisted|isolated|pnp|\*?)$/) {
+                    bad = 1; exit
+                }
+            }
+            END { exit bad }
+            ' "$npmrc_file"
+        }
         for file in $changed_files; do
             [ -n "$file" ] || continue
             base_name=${file##*/}
+            if [ "$base_name" = ".npmrc" ]; then
+                full="$path/$file"
+                if [ -e "$full" ]; then
+                    if ! validate_npmrc "$full"; then
+                        add_flag "$file (unsafe npm configuration or secret)"
+                    fi
+                fi
+                continue
+            fi
             case "$base_name" in
                 .env.example|.env.sample|.env.template) ;;
-                .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|*.ppk|*.kdbx|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials.json|secrets.json|secrets.yml|secrets.yaml|.npmrc|.pypirc|.netrc|.git-credentials|auth.json)
+                .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|*.ppk|*.kdbx|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials.json|secrets.json|secrets.yml|secrets.yaml|.pypirc|.netrc|.git-credentials|auth.json)
                     add_flag "$file (sensitive filename)"
                     continue
                     ;;
@@ -1516,6 +1846,39 @@ public sealed class RepositoryGitService
         printf 'RUNNER_HEAD:%s\n' "$head"
         """;
 
+    private const string SyncBaseMergeScript = CommonWorkerPrelude + "\n" + """
+        path=$1 url=$2 expectedBranch=$3 baseBranch=$4 bundle=$5 gitUser=$6 gitEmail=$7
+        IFS= read -r _unused || true
+        trap 'rm -f -- "$bundle"' EXIT
+
+        base=${path%/*}
+        verify_clone
+        require_clean
+        current=$(g symbolic-ref --quiet --short HEAD) || die "Worker is in detached HEAD state."
+        [ "$current" = "$expectedBranch" ] || die "Expected branch '$expectedBranch', found '$current'."
+        git -C "$path" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.file.allow=always \
+            fetch --no-tags -- "$bundle" "refs/heads/$baseBranch:refs/remotes/origin/$baseBranch" >/dev/null
+        if g merge-base --is-ancestor "refs/remotes/origin/$baseBranch" HEAD >/dev/null 2>&1; then
+            printf 'RUNNER_SYNC_STATE:up_to_date\n'
+            exit 0
+        fi
+        set +e
+        g -c user.name="$gitUser" -c user.email="$gitEmail" merge --no-edit --no-commit "refs/remotes/origin/$baseBranch" >/dev/null 2>&1
+        merge_rc=$?
+        set -e
+        conflicts=$(g diff --name-only --diff-filter=U || true)
+        if [ "$merge_rc" -ne 0 ] || [ -n "$conflicts" ]; then
+            printf 'RUNNER_SYNC_STATE:conflicted\n'
+        else
+            printf 'RUNNER_SYNC_STATE:merged_clean\n'
+        fi
+        printf 'RUNNER_CONFLICT_FILES_START\n'
+        if [ -n "$conflicts" ]; then
+            printf '%s\n' "$conflicts"
+        fi
+        printf '\nRUNNER_CONFLICT_FILES_END\n'
+        """;
+
     private const string ConflictPrepareScript = CommonWorkerPrelude + "\n" + """
         path=$1 url=$2 branch=$3 baseBranch=$4 bundle=$5
         IFS= read -r _unused || true
@@ -1580,5 +1943,265 @@ public sealed class RepositoryGitService
         git -C "$path" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.file.allow=always \
             fetch --no-tags -- "$bundle" "refs/heads/$branch:refs/heads/$branch" >/dev/null
         g checkout -B "$branch" "$commitSha" >/dev/null
+        """;
+
+    private const string AutoBuildScript = """
+        set -eu
+        path=$PWD
+        if [ -d "$path/.git" ]; then
+            exclude_file="$path/.git/info/exclude"
+            mkdir -p -- "$path/.git/info"
+            touch -- "$exclude_file"
+            for pat in node_modules/ dist/ bin/ obj/ .angular/ .vite/ .pytest_cache/ .mypy_cache/ __pycache__/; do
+                grep -Fxq "$pat" "$exclude_file" 2>/dev/null || printf '%s\n' "$pat" >> "$exclude_file"
+            done
+        fi
+        ran_flag=$(mktemp)
+        fail_flag=$(mktemp)
+        rm -f -- "$ran_flag" "$fail_flag"
+        trap 'rm -f -- "$ran_flag" "$fail_flag"' EXIT
+
+        slns=$(find . -maxdepth 3 \( -name .git -o -name node_modules -o -name bin -o -name obj \) -prune -o -type f \( -name '*.sln' -o -name '*.slnx' \) -print | sort)
+        if [ -n "$slns" ] && command -v dotnet >/dev/null 2>&1; then
+            printf '%s\n' "$slns" | while IFS= read -r sln; do
+                [ -n "$sln" ] || continue
+                : > "$ran_flag"
+                echo "Building .NET solution $sln..."
+                dotnet build "$sln" --nologo || { : > "$fail_flag"; break; }
+            done
+            [ ! -e "$fail_flag" ] || exit 1
+        elif command -v dotnet >/dev/null 2>&1; then
+            csprojs=$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name bin -o -name obj \) -prune -o -type f -name '*.csproj' -print | sort)
+            if [ -n "$csprojs" ]; then
+                printf '%s\n' "$csprojs" | while IFS= read -r proj; do
+                    [ -n "$proj" ] || continue
+                    : > "$ran_flag"
+                    echo "Building .NET project $proj..."
+                    dotnet build "$proj" --nologo || { : > "$fail_flag"; break; }
+                done
+                [ ! -e "$fail_flag" ] || exit 1
+            fi
+        fi
+
+        pkgs=$(find . -maxdepth 3 \( -name .git -o -name node_modules -o -name dist -o -name bin -o -name obj -o -name coverage \) -prune -o -type f -name 'package.json' -print | sort)
+        if [ -n "$pkgs" ] && command -v node >/dev/null 2>&1; then
+            printf '%s\n' "$pkgs" | while IFS= read -r pkg; do
+                [ -n "$pkg" ] || continue
+                dir=${pkg%/*}
+                has_build=$(node -e "const p=require(process.argv[1]); process.stdout.write(p.scripts && typeof p.scripts.build==='string' ? '1' : '0')" "$path/${pkg#./}" 2>/dev/null || printf '0')
+                if [ "$has_build" = "1" ] || [ -f "$dir/tsconfig.json" ]; then
+                    : > "$ran_flag"
+                    (
+                        set -eu
+                        cd -- "$dir"
+                        if [ ! -d node_modules ]; then
+                            if [ -f package-lock.json ]; then
+                                npm ci --no-audit --no-fund || { echo "npm ci failed; falling back to clean npm install..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }; }
+                            else
+                                npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }
+                            fi
+                        fi
+                        if [ "$has_build" = "1" ]; then
+                            echo "Building Node project in $dir (npm run build)..."
+                            npm run build
+                        else
+                            echo "Typechecking TypeScript project in $dir..."
+                            if [ -x ./node_modules/.bin/tsc ]; then
+                                ./node_modules/.bin/tsc --noEmit
+                            else
+                                npx --no-install tsc --noEmit
+                            fi
+                        fi
+                    ) || { : > "$fail_flag"; break; }
+                fi
+            done
+            [ ! -e "$fail_flag" ] || exit 1
+        fi
+
+        py_files=$(find . -maxdepth 4 \( -name .git -o -name .venv -o -name venv -o -name node_modules -o -name __pycache__ \) -prune -o -type f -name '*.py' -print | head -n 200)
+        if [ -n "$py_files" ] && command -v python3 >/dev/null 2>&1; then
+            printf '%s\n' "$py_files" | while IFS= read -r py; do
+                [ -n "$py" ] || continue
+                : > "$ran_flag"
+                python3 -m py_compile "$py" || { : > "$fail_flag"; break; }
+            done
+            [ ! -e "$fail_flag" ] || exit 1
+        fi
+
+        if [ -f go.mod ] && command -v go >/dev/null 2>&1; then
+            : > "$ran_flag"
+            echo "Building Go module..."
+            go build ./...
+        fi
+
+        if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+            : > "$ran_flag"
+            echo "Checking Rust crate..."
+            cargo check
+        fi
+
+        if [ ! -e "$ran_flag" ]; then
+            echo "RUNNER_VERIFICATION:not_applicable"
+        fi
+        """;
+
+    private const string AutoTestScript = """
+        set -eu
+        path=$PWD
+        ran_flag=$(mktemp)
+        fail_flag=$(mktemp)
+        rm -f -- "$ran_flag" "$fail_flag"
+        trap 'rm -f -- "$ran_flag" "$fail_flag"' EXIT
+
+        slns=$(find . -maxdepth 3 \( -name .git -o -name node_modules -o -name bin -o -name obj \) -prune -o -type f \( -name '*.sln' -o -name '*.slnx' \) -print | sort)
+        if [ -n "$slns" ] && command -v dotnet >/dev/null 2>&1; then
+            dotnet_dir=${DOTNET_ROOT:-/usr/share/dotnet}
+            [ -d "$dotnet_dir" ] || dotnet_dir=$(dirname "$(command -v dotnet)")
+            needed_nets=$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name bin -o -name obj \) -prune -o -type f -name '*.csproj' -exec grep -ohE 'net[0-9]+\.[0-9]+' {} + 2>/dev/null | sed 's/^net//' | sort -u || true)
+            for net_ver in $needed_nets; do
+                [ -n "$net_ver" ] || continue
+                has_core=$(find "$dotnet_dir/shared/Microsoft.NETCore.App" "$HOME/.dotnet/shared/Microsoft.NETCore.App" -maxdepth 1 -type d -name "${net_ver}.*" 2>/dev/null | head -n 1 || true)
+                has_asp=$(find "$dotnet_dir/shared/Microsoft.AspNetCore.App" "$HOME/.dotnet/shared/Microsoft.AspNetCore.App" -maxdepth 1 -type d -name "${net_ver}.*" 2>/dev/null | head -n 1 || true)
+                if [ -z "$has_core" ] || [ -z "$has_asp" ]; then
+                    echo "Required .NET ${net_ver} runtime missing; installing automatically..."
+                    if command -v curl >/dev/null 2>&1 && curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh; then
+                        target_dotnet=$dotnet_dir
+                        if [ ! -w "$target_dotnet" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                            sudo -n bash /tmp/dotnet-install.sh --channel "$net_ver" --runtime aspnetcore --install-dir "$target_dotnet" || true
+                        else
+                            if [ ! -w "$target_dotnet" ]; then
+                                target_dotnet="$HOME/.dotnet"
+                                mkdir -p "$target_dotnet"
+                                # Never symlink host/sdk to read-only /usr/share/dotnet: dotnet-install needs a writable host/fxr
+                                # and vstest resolves testhost relative to sdk/, which would point back to /usr/share/dotnet.
+                                if [ -L "$target_dotnet/host" ]; then rm -f "$target_dotnet/host"; fi
+                                if [ -L "$target_dotnet/sdk" ]; then rm -f "$target_dotnet/sdk"; fi
+                                for fw in Microsoft.NETCore.App Microsoft.AspNetCore.App; do
+                                    if [ -d "$dotnet_dir/shared/$fw" ]; then
+                                        mkdir -p "$target_dotnet/shared/$fw"
+                                        for d in "$dotnet_dir/shared/$fw"/*; do
+                                            [ -e "$d" ] || continue
+                                            bn=${d##*/}
+                                            [ -e "$target_dotnet/shared/$fw/$bn" ] || ln -s "$d" "$target_dotnet/shared/$fw/$bn" 2>/dev/null || true
+                                        done
+                                    fi
+                                done
+                                bash /tmp/dotnet-install.sh --channel "$net_ver" --install-dir "$target_dotnet" || true
+                            else
+                                bash /tmp/dotnet-install.sh --channel "$net_ver" --runtime aspnetcore --install-dir "$target_dotnet" || true
+                            fi
+                        fi
+                        rm -f /tmp/dotnet-install.sh
+                        dotnet_dir=$target_dotnet
+                        export DOTNET_ROOT="$dotnet_dir"
+                        export PATH="$dotnet_dir:$PATH"
+                    fi
+                fi
+            done
+            if [ -d "$HOME/.dotnet/shared/Microsoft.NETCore.App" ] && [ "$dotnet_dir" != "$HOME/.dotnet" ]; then
+                export DOTNET_ROOT="$HOME/.dotnet"
+                export PATH="$HOME/.dotnet:$PATH"
+            fi
+            printf '%s\n' "$slns" | while IFS= read -r sln; do
+                [ -n "$sln" ] || continue
+                : > "$ran_flag"
+                echo "Testing .NET solution $sln..."
+                dotnet test "$sln" --no-build --nologo || { : > "$fail_flag"; break; }
+            done
+            [ ! -e "$fail_flag" ] || exit 1
+        fi
+
+        pkgs=$(find . -maxdepth 3 \( -name .git -o -name node_modules -o -name dist -o -name bin -o -name obj -o -name coverage \) -prune -o -type f -name 'package.json' -print | sort)
+        if [ -n "$pkgs" ] && command -v node >/dev/null 2>&1; then
+            printf '%s\n' "$pkgs" | while IFS= read -r pkg; do
+                [ -n "$pkg" ] || continue
+                dir=${pkg%/*}
+                test_script=$(node -e "const p=require(process.argv[1]); process.stdout.write(p.scripts && typeof p.scripts.test==='string' ? p.scripts.test : '')" "$path/${pkg#./}" 2>/dev/null || printf '')
+                case "$test_script" in
+                    ""|*"no test specified"*) continue ;;
+                esac
+                : > "$ran_flag"
+                (
+                    set -eu
+                    cd -- "$dir"
+                    export CI=true
+                    if printf '%s' "$test_script" | grep -qE '(^| )ng test'; then
+                        find_chrome() {
+                            for b in "${CHROME_BIN:-}" "$(command -v google-chrome 2>/dev/null || true)" "$(command -v chromium 2>/dev/null || true)" "$(command -v chromium-browser 2>/dev/null || true)"; do
+                                if [ -n "$b" ] && [ -x "$b" ]; then printf '%s' "$b"; return 0; fi
+                            done
+                            find "${HOME:-/home/worker}/.cache/ms-playwright" /root/.cache/ms-playwright /tmp/pw-runner -maxdepth 5 -type f \( -name chrome -o -name headless_shell -o -name chrome-headless-shell \) 2>/dev/null | head -n 1 || true
+                        }
+                        if [ ! -d node_modules ]; then
+                            if [ -f package-lock.json ]; then
+                                npm ci --no-audit --no-fund || { echo "npm ci failed; falling back to clean npm install..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }; }
+                            else
+                                npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }
+                            fi
+                        fi
+                        real_chrome=$(find_chrome)
+                        if [ -z "$real_chrome" ]; then
+                            echo "Headless browser not found in worker; installing Chromium automatically for Angular tests..."
+                            if [ "$(id -u)" -eq 0 ] && command -v apt-get >/dev/null 2>&1; then
+                                DEBIAN_FRONTEND=noninteractive apt-get update -qq && (apt-get install -y -qq --no-install-recommends chromium || apt-get install -y -qq --no-install-recommends chromium-browser) || true
+                            elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && command -v apt-get >/dev/null 2>&1; then
+                                sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo -n sh -c 'apt-get install -y -qq --no-install-recommends chromium || apt-get install -y -qq --no-install-recommends chromium-browser' || true
+                            fi
+                            real_chrome=$(find_chrome)
+                        fi
+                        if [ -z "$real_chrome" ] && command -v npm >/dev/null 2>&1; then
+                            mkdir -p /tmp/pw-runner
+                            npm --prefix /tmp/pw-runner install --no-save --no-audit --no-fund playwright >/dev/null 2>&1 || true
+                            if [ -x /tmp/pw-runner/node_modules/.bin/playwright ]; then
+                                /tmp/pw-runner/node_modules/.bin/playwright install chromium || true
+                                if [ "$(id -u)" -eq 0 ]; then
+                                    /tmp/pw-runner/node_modules/.bin/playwright install-deps chromium >/dev/null 2>&1 || true
+                                elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                                    sudo -n /tmp/pw-runner/node_modules/.bin/playwright install-deps chromium >/dev/null 2>&1 || true
+                                fi
+                            fi
+                            real_chrome=$(find_chrome)
+                        fi
+                        if [ -n "$real_chrome" ]; then
+                            wrapper=$(mktemp "${TMPDIR:-/tmp}/runner-chrome-bin.XXXXXX") || exit 1
+                            trap 'rm -f -- "$wrapper"' EXIT
+                            printf '#!/bin/sh\nexec "%s" --no-sandbox --disable-dev-shm-usage "$@"\n' "$real_chrome" > "$wrapper"
+                            chmod +x "$wrapper"
+                            export CHROME_BIN="$wrapper"
+                            if "$CHROME_BIN" --version >/dev/null 2>&1; then
+                                if [ -f angular.json ] && grep -qE '@angular/build:unit-test|vitest' angular.json && ! grep -q 'karma' angular.json; then
+                                    echo "Testing Angular 21+ Vitest project in $dir..."
+                                    npm test -- --watch=false
+                                else
+                                    echo "Testing Angular project in $dir (CHROME_BIN=$CHROME_BIN)..."
+                                    npm test -- --watch=false --browsers=ChromeHeadless
+                                fi
+                            else
+                                echo "RUNNER_VERIFICATION:environment_blocked installed Chromium cannot run. Check worker system libraries." >&2
+                                exit 1
+                            fi
+                        else
+                            echo "RUNNER_VERIFICATION:environment_blocked Angular tests require a working Chrome or Chromium." >&2
+                            exit 1
+                        fi
+                    else
+                        if [ ! -d node_modules ]; then
+                            if [ -f package-lock.json ]; then
+                                npm ci --no-audit --no-fund || { echo "npm ci failed; falling back to clean npm install..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }; }
+                            else
+                                npm install --no-audit --no-fund --no-package-lock || { echo "npm install failed; retrying with --legacy-peer-deps..."; rm -rf node_modules; npm install --no-audit --no-fund --no-package-lock --legacy-peer-deps; }
+                            fi
+                        fi
+                        echo "Testing Node project in $dir (npm test)..."
+                        npm test
+                    fi
+                ) || { : > "$fail_flag"; break; }
+            done
+            [ ! -e "$fail_flag" ] || exit 1
+        fi
+
+        if [ ! -e "$ran_flag" ]; then
+            echo "RUNNER_VERIFICATION:not_applicable"
+        fi
         """;
 }

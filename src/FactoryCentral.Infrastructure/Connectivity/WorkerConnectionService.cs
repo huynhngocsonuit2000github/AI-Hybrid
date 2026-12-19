@@ -164,6 +164,7 @@ public class WorkerConnectionService
     private readonly ManagedSshKeyService _managedSshKeys;
     private readonly IConfiguration _configuration;
     private readonly ILogger<WorkerConnectionService> _logger;
+    private readonly FactoryVaultRegistry? _vaults;
 
     private static readonly (string Id, string Name, string Bin, string VersionCmd)[] ProbedTools =
     {
@@ -183,7 +184,8 @@ public class WorkerConnectionService
         ProviderRegistry providers,
         ManagedSshKeyService managedSshKeys,
         IConfiguration configuration,
-        ILogger<WorkerConnectionService> logger)
+        ILogger<WorkerConnectionService> logger,
+        FactoryVaultRegistry? vaults = null)
     {
         _db = db;
         _docker = docker;
@@ -192,6 +194,7 @@ public class WorkerConnectionService
         _managedSshKeys = managedSshKeys;
         _configuration = configuration;
         _logger = logger;
+        _vaults = vaults;
     }
 
     public async Task<WorkerEnvironmentDto> GetEnvironmentAsync(Guid workerId, CancellationToken ct = default)
@@ -464,6 +467,27 @@ public class WorkerConnectionService
             if (inspect is { Running: true })
             {
                 await SyncAuthorizedKeysIntoContainerAsync(worker.ContainerId, worker.LinuxUser, existingKeys, ct);
+            }
+        }
+
+        var poolEntry = await _db.WorkerPool.FirstOrDefaultAsync(p => p.WorkerId == workerId, ct);
+        if (poolEntry is not null && _vaults is not null)
+        {
+            var plainKey = _managedSshKeys.UnprotectPrivateKey(worker.ManagedSshPrivateKeyProtected);
+            if (!string.IsNullOrWhiteSpace(plainKey))
+            {
+                poolEntry.ProtectedPrivateKey = _vaults.WorkerSshKeys.Protect(workerId, plainKey);
+                poolEntry.SshStatus = "connected";
+                poolEntry.Detail = null;
+                if (poolEntry.IsPaused && (poolEntry.PausedReason?.Contains("SSH", StringComparison.OrdinalIgnoreCase) ?? false))
+                {
+                    poolEntry.IsPaused = false;
+                    poolEntry.PausedReason = null;
+                    poolEntry.PausedAt = null;
+                }
+                poolEntry.Revision = Guid.NewGuid().ToString("N");
+                poolEntry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                await _db.SaveChangesAsync(ct);
             }
         }
 

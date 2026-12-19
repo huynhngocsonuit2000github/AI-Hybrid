@@ -17,6 +17,9 @@ COPY src/FactoryCentral.Api/ src/FactoryCentral.Api/
 COPY --from=frontend-build /src/web/dist/factory-central/browser src/FactoryCentral.Api/wwwroot
 RUN dotnet publish src/FactoryCentral.Api/FactoryCentral.Api.csproj -c Release -o /app/publish --no-self-contained
 
+# Deployment Runner uses the Docker CLI and its Compose and Buildx plugins.
+FROM docker:29-cli AS docker-cli
+
 # Stage 3: Runtime
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
@@ -24,6 +27,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends git openssh-client sqlite3 curl && \
     rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /data /data/keys /data/worktrees
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 COPY --from=backend-build /app/publish ./
 
 ENV ASPNETCORE_URLS=http://+:8080 \

@@ -748,9 +748,13 @@ public partial class WorkerLifecycleService
         var nextMem = req.MemoryMiB ?? (worker.MemoryBytes / (1024L * 1024L));
         var nextRestart = string.IsNullOrWhiteSpace(req.RestartPolicy) ? worker.RestartPolicy : ValidateRestartPolicy(req.RestartPolicy);
 
-        var (port, collision) = nextSsh
-            ? await ResolvePortCandidateAsync(req.SshHostPort ?? worker.SshHostPort, req.BindHostLoopback ?? true, excludeWorkerId: workerId, ct)
-            : ((int?)null, false);
+        var keepingOwnPort = worker.SshEnabled && worker.SshHostPort.HasValue &&
+            (!req.SshHostPort.HasValue || req.SshHostPort.Value == worker.SshHostPort.Value);
+        var (port, collision) = !nextSsh
+            ? ((int?)null, false)
+            : keepingOwnPort
+                ? (worker.SshHostPort, false)
+                : await ResolvePortCandidateAsync(req.SshHostPort ?? worker.SshHostPort, req.BindHostLoopback ?? true, excludeWorkerId: workerId, ct);
 
         return new
         {
@@ -822,9 +826,13 @@ public partial class WorkerLifecycleService
             ? (string.IsNullOrWhiteSpace(worker.NetworkAlias) ? BuildNetworkAlias(worker.DisplayName, workerId) : worker.NetworkAlias!)
             : ValidateNetworkAlias(req.NetworkAlias);
 
-        var (port, collision) = nextSsh
-            ? await ResolvePortCandidateAsync(req.SshHostPort ?? worker.SshHostPort, req.BindHostLoopback ?? true, excludeWorkerId: workerId, ct)
-            : ((int?)null, false);
+        var keepingOwnPort = worker.SshEnabled && worker.SshHostPort.HasValue &&
+            (!req.SshHostPort.HasValue || req.SshHostPort.Value == worker.SshHostPort.Value);
+        var (port, collision) = !nextSsh
+            ? ((int?)null, false)
+            : keepingOwnPort
+                ? (worker.SshHostPort, false)
+                : await ResolvePortCandidateAsync(req.SshHostPort ?? worker.SshHostPort, req.BindHostLoopback ?? true, excludeWorkerId: workerId, ct);
         if (collision)
         {
             throw new InvalidOperationException($"Requested SSH host port {req.SshHostPort} is already in use.");

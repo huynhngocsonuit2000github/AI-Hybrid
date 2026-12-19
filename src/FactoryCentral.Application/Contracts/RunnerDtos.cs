@@ -232,7 +232,7 @@ public sealed record RepositoryConfigDto(
     string WorkspaceStrategy = "isolated_worktree",
     string? PreferredProvider = null,
     string? PreferredModel = null,
-    int MaxConcurrency = 2,
+    int MaxConcurrency = 0,
     bool IsExecutionEnabled = true);
 
 public sealed record StoredRepositoryRef(RepositoryConfigDto Config, string? ProtectedToken);

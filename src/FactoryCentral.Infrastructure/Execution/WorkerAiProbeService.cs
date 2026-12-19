@@ -220,11 +220,12 @@ public sealed class WorkerAiProbeService
                                 fracEl.ValueKind != JsonValueKind.Number) continue;
                             var remainingPct = Math.Clamp((int)Math.Round(fracEl.GetDouble() * 100.0), 0, 100);
                             var usedPct = Math.Clamp(100 - remainingPct, 0, 100);
+                            var disabled = bucket.TryGetProperty("disabled", out var disEl) && disEl.ValueKind == JsonValueKind.True;
                             long? resetsAt = bucket.TryGetProperty("reset_time", out var rt) &&
                                 DateTimeOffset.TryParse(rt.GetString(), out var dto)
                                     ? dto.ToUnixTimeSeconds()
                                     : null;
-                            var entry = new { usedPercent = usedPct, resetsAt };
+                            var entry = new { usedPercent = usedPct, resetsAt, disabled };
                             if (window == "5h" && primaryQuota is null) primaryQuota = entry;
                             else if (window == "weekly" && secondaryQuota is null) secondaryQuota = entry;
                             else if (primaryQuota is null) primaryQuota = entry;

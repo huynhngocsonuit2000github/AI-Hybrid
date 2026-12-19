@@ -8,7 +8,11 @@ RUN dotnet publish src/FactoryCentral.Worker/FactoryCentral.Worker.csproj -c Rel
 FROM mcr.microsoft.com/dotnet/runtime:10.0 AS runtime
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      openssh-server git bubblewrap curl ca-certificates jq nano unzip sudo procps && \
+      openssh-server git bubblewrap curl ca-certificates jq nano unzip sudo procps \
+      libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libdrm2 libdbus-1-3 libxcb1 libxkbcommon0 \
+      libx11-6 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libatspi2.0-0 && \
+    (apt-get install -y --no-install-recommends libglib2.0-0t64 libcups2t64 libasound2t64 || \
+     apt-get install -y --no-install-recommends libglib2.0-0 libcups2 libasound2) && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash -u 1000 worker && \

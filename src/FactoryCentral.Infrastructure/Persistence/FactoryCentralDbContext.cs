@@ -1,5 +1,6 @@
 using FactoryCentral.Domain.AiAccounts;
 using FactoryCentral.Domain.ControlCenter;
+using FactoryCentral.Domain.Deployment;
 using FactoryCentral.Domain.Execution;
 using FactoryCentral.Domain.Requirements;
 using FactoryCentral.Domain.System;
@@ -44,6 +45,11 @@ public class FactoryCentralDbContext : DbContext
     public DbSet<TaskDependencyEdge> TaskDependencies => Set<TaskDependencyEdge>();
     public DbSet<JiraDependencyState> JiraDependencyStates => Set<JiraDependencyState>();
     public DbSet<MergeReservation> MergeReservations => Set<MergeReservation>();
+    public DbSet<ReviewFinding> ReviewFindings => Set<ReviewFinding>();
+    public DbSet<VisualQaRun> VisualQaRuns => Set<VisualQaRun>();
+    public DbSet<QualityGateRun> QualityGateRuns => Set<QualityGateRun>();
+    public DbSet<EngineeringFeedbackEntry> EngineeringFeedback => Set<EngineeringFeedbackEntry>();
+    public DbSet<ApprovedDesignArtifact> ApprovedDesignArtifacts => Set<ApprovedDesignArtifact>();
 
     // Requirement Sync & Jira Mapping
     public DbSet<RequirementSourceConfig> RequirementSources => Set<RequirementSourceConfig>();
@@ -51,6 +57,16 @@ public class FactoryCentralDbContext : DbContext
     public DbSet<RequirementJiraMapping> RequirementJiraMappings => Set<RequirementJiraMapping>();
     public DbSet<RequirementJiraTicket> RequirementJiraTickets => Set<RequirementJiraTicket>();
     public DbSet<RequirementSyncEvent> RequirementSyncEvents => Set<RequirementSyncEvent>();
+
+    // Phase 3: Onboarding, Greenfield Intakes & Knowledge Metadata Sync
+    public DbSet<GreenfieldIntakeRecord> GreenfieldIntakes => Set<GreenfieldIntakeRecord>();
+    public DbSet<ProjectOnboardingCheckpoint> ProjectOnboardingCheckpoints => Set<ProjectOnboardingCheckpoint>();
+    public DbSet<ProjectMetadataOutbox> ProjectMetadataOutbox => Set<ProjectMetadataOutbox>();
+    public DbSet<JiraSyncOutbox> JiraSyncOutbox => Set<JiraSyncOutbox>();
+    public DbSet<KnowledgeSyncJob> KnowledgeSyncJobs => Set<KnowledgeSyncJob>();
+    public DbSet<DeploymentConfiguration> DeploymentConfigurations => Set<DeploymentConfiguration>();
+    public DbSet<DeploymentJob> DeploymentJobs => Set<DeploymentJob>();
+    public DbSet<DeploymentSecret> DeploymentSecrets => Set<DeploymentSecret>();
 
     // System
     public DbSet<AdminUser> Admins => Set<AdminUser>();
@@ -339,6 +355,8 @@ public class FactoryCentralDbContext : DbContext
             entity.ToTable("IncomingRequirements");
             entity.HasKey(r => r.Id);
             entity.Property(r => r.KnowledgeCommit).HasDefaultValue("").IsRequired();
+            entity.Property(r => r.SourceBranch).HasDefaultValue("main").IsRequired();
+            entity.Property(r => r.UnifiedStatus).HasDefaultValue("Ready for Review").IsRequired();
             entity.Property(r => r.ValidationStatus).HasConversion<string>().IsRequired();
             entity.Property(r => r.ProcessingState).HasConversion<string>().IsRequired();
             entity.HasIndex(r => new { r.RequirementId, r.Version }).IsUnique();
@@ -367,6 +385,64 @@ public class FactoryCentralDbContext : DbContext
             entity.HasIndex(e => new { e.RequirementId, e.RequirementVersion, e.CreatedAtUtc });
         });
 
+        modelBuilder.Entity<GreenfieldIntakeRecord>(entity =>
+        {
+            entity.ToTable("GreenfieldIntakes");
+            entity.HasKey(g => g.Id);
+            entity.HasIndex(g => new { g.RequirementId, g.Version }).IsUnique();
+            entity.HasIndex(g => g.ProjectId);
+        });
+
+        modelBuilder.Entity<ProjectOnboardingCheckpoint>(entity =>
+        {
+            entity.ToTable("ProjectOnboardingCheckpoints");
+            entity.HasKey(c => c.Id);
+            entity.HasIndex(c => c.ProjectId).IsUnique();
+        });
+
+        modelBuilder.Entity<ProjectMetadataOutbox>(entity =>
+        {
+            entity.ToTable("ProjectMetadataOutbox");
+            entity.HasKey(o => o.Id);
+            entity.HasIndex(o => o.ProjectId).IsUnique();
+        });
+
+        modelBuilder.Entity<JiraSyncOutbox>(entity =>
+        {
+            entity.ToTable("JiraSyncOutbox");
+            entity.HasKey(o => o.Id);
+            entity.HasIndex(o => new { o.ProjectId, o.RequirementId, o.RequirementVersion }).IsUnique();
+        });
+
+        modelBuilder.Entity<KnowledgeSyncJob>(entity =>
+        {
+            entity.ToTable("KnowledgeSyncJobs");
+            entity.HasKey(k => k.Id);
+            entity.HasIndex(k => new { k.ProjectId, k.Repository, k.MergeCommitSha }).IsUnique();
+            entity.HasIndex(k => new { k.Status, k.NextRetryAtUtc });
+            entity.HasIndex(k => new { k.RepositoryId, k.CreatedAt });
+        });
+
+        modelBuilder.Entity<DeploymentConfiguration>(entity =>
+        {
+            entity.HasIndex(e => new { e.ProjectId, e.Mode }).IsUnique();
+            entity.HasIndex(e => new { e.RepositoryUrl, e.Mode });
+        });
+
+        modelBuilder.Entity<DeploymentJob>(entity =>
+        {
+            entity.HasIndex(e => new { e.DeploymentId, e.EventKey }).IsUnique();
+            entity.HasIndex(e => new { e.Status, e.RunAfter });
+            entity.HasIndex(e => new { e.DeploymentId, e.CreatedAt });
+            entity.HasOne<DeploymentConfiguration>().WithMany().HasForeignKey(e => e.DeploymentId).OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<DeploymentSecret>(entity =>
+        {
+            entity.HasIndex(e => new { e.DeploymentId, e.Name }).IsUnique();
+            entity.HasOne<DeploymentConfiguration>().WithMany().HasForeignKey(e => e.DeploymentId).OnDelete(DeleteBehavior.Cascade);
+        });
+
         // System
         modelBuilder.Entity<AdminUser>(entity =>
         {
@@ -389,6 +465,52 @@ public class FactoryCentralDbContext : DbContext
             entity.HasKey(a => a.Id);
             entity.Property(a => a.Kind).HasMaxLength(64).IsRequired();
             entity.HasIndex(a => a.TimestampUtc);
+        });
+
+        // Quality Gates, Structured Review Findings, Visual QA & Engineering Feedback
+        modelBuilder.Entity<ReviewFinding>(entity =>
+        {
+            entity.ToTable("ReviewFindings");
+            entity.HasKey(f => f.Id);
+            entity.HasIndex(f => new { f.TaskId, f.ReviewRound });
+            entity.HasIndex(f => new { f.TaskId, f.HeadSha });
+            entity.HasIndex(f => new { f.TaskId, f.FindingCode });
+            entity.HasIndex(f => f.ResolutionStatus);
+        });
+
+        modelBuilder.Entity<VisualQaRun>(entity =>
+        {
+            entity.ToTable("VisualQaRuns");
+            entity.HasKey(v => v.Id);
+            entity.HasIndex(v => new { v.TaskId, v.HeadSha });
+            entity.HasIndex(v => new { v.IssueKey, v.CreatedAtUtc });
+            entity.HasIndex(v => v.Status);
+        });
+
+        modelBuilder.Entity<QualityGateRun>(entity =>
+        {
+            entity.ToTable("QualityGateRuns");
+            entity.HasKey(q => q.Id);
+            entity.HasIndex(q => new { q.TaskId, q.HeadSha });
+            entity.HasIndex(q => new { q.IssueKey, q.CreatedAtUtc });
+            entity.HasIndex(q => q.OverallDecision);
+        });
+
+        modelBuilder.Entity<EngineeringFeedbackEntry>(entity =>
+        {
+            entity.ToTable("EngineeringFeedback");
+            entity.HasKey(e => e.Id);
+            entity.HasIndex(e => new { e.RepositoryId, e.IsActive, e.UpdatedAtUtc });
+            entity.HasIndex(e => new { e.IssueKey, e.Category });
+        });
+
+        modelBuilder.Entity<ApprovedDesignArtifact>(entity =>
+        {
+            entity.ToTable("ApprovedDesignArtifacts");
+            entity.HasKey(a => a.Id);
+            entity.HasIndex(a => new { a.RequirementId, a.RequirementVersion, a.PayloadHash }).IsUnique();
+            entity.HasIndex(a => new { a.ProjectId, a.CreatedAtUtc });
+            entity.HasIndex(a => a.TargetId);
         });
     }
 }

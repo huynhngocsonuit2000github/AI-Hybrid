@@ -6,6 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Content Update="runner-worker-seccomp.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\FactoryCentral.Domain\FactoryCentral.Domain.csproj" />
     <ProjectReference Include="..\FactoryCentral.Application\FactoryCentral.Application.csproj" />
     <ProjectReference Include="..\FactoryCentral.Infrastructure\FactoryCentral.Infrastructure.csproj" />

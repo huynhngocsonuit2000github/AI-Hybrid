@@ -264,6 +264,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("KnowledgeProjectId")
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("MaxConcurrency")
                         .HasColumnType("INTEGER");
 
@@ -434,6 +437,307 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.ToTable("WorkerPool", (string)null);
                 });
 
+            modelBuilder.Entity("FactoryCentral.Domain.Deployment.DeploymentConfiguration", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ApplicationUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ApprovedRuntimeHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("AutoApprove")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("AutoBootstrap")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("AutoDeploy")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("CurrentCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("CurrentJobId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Environment")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("EnvironmentJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("InitializingPagesSite")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("LastDeploymentAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("LocalPort")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("MaxRecoveryAttempts")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ObserveAfter")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("PreferredWorkerId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PreviousCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProbesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("ProjectId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("PublishKnowledge")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PublishUrl")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReadinessFilesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RepositoryUrl")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("SecretReferencesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceBranch")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("TargetAuthorized")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProjectId", "Mode")
+                        .IsUnique();
+
+                    b.HasIndex("RepositoryUrl", "Mode");
+
+                    b.ToTable("DeploymentConfigurations");
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Deployment.DeploymentJob", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ApplicationUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BuildStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("CancelRequested")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("CompletedAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("ConfigurationRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DeploymentStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("DispatchRequested")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("EventKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("ExternalRunId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KnowledgeAttempts")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KnowledgeError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgePayloadJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("KnowledgePullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KnowledgePullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("KnowledgeRunAfter")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KnowledgeStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Logs")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Operation")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("PlanApproved")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PlanJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PreparedHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PreviousCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("ProjectId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("RecoveryOf")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("RestoreFrom")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RetryCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReviewSummary")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReviewedHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("RunAfter")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RuntimeHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ServicesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("SnapshotBound")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("SourcePullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("StartedAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TargetCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Trigger")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerificationJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerificationStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("WorkerId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DeploymentId", "CreatedAt");
+
+                    b.HasIndex("DeploymentId", "EventKey")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "RunAfter");
+
+                    b.ToTable("DeploymentJobs");
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Deployment.DeploymentSecret", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProtectedValue")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DeploymentId", "Name")
+                        .IsUnique();
+
+                    b.ToTable("DeploymentSecrets");
+                });
+
             modelBuilder.Entity("FactoryCentral.Domain.Execution.AgentRunRecord", b =>
                 {
                     b.Property<Guid>("RunId")
@@ -477,6 +781,189 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.HasKey("RunId");
 
                     b.ToTable("AgentRuns", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.ApprovedDesignArtifact", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AcceptanceCriteriaJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AppArchetype")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ArtifactSource")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BrandName")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ComponentSpecsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignIntentJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignSpecJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignSpecSha256")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsUiProject")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KnowledgeCommit")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PromptGuidance")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReferenceHtml")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReferenceHtmlSha256")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReferencePath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RoutesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SpecPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TargetId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("UiFrameworkHint")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TargetId");
+
+                    b.HasIndex("ProjectId", "CreatedAtUtc");
+
+                    b.HasIndex("RequirementId", "RequirementVersion", "PayloadHash")
+                        .IsUnique();
+
+                    b.ToTable("ApprovedDesignArtifacts", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.EngineeringFeedbackEntry", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Category")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GuidanceForNextAttempt")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("HeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("IssueKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgeProjectId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Provider")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RecurrenceCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("RepositoryId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceFindingCode")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Summary")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TaskId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("UpdatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("WorkerId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("WorkerName")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("IssueKey", "Category");
+
+                    b.HasIndex("RepositoryId", "IsActive", "UpdatedAtUtc");
+
+                    b.ToTable("EngineeringFeedback", (string)null);
                 });
 
             modelBuilder.Entity("FactoryCentral.Domain.Execution.ExecutionChangeSummary", b =>
@@ -871,7 +1358,13 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DeveloperWorkerId")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("ExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("FindingsJson")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("FixExecutionId")
@@ -897,6 +1390,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.Property<string>("JiraSyncedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("PayloadHash")
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("PrNumber")
                         .HasColumnType("INTEGER");
 
@@ -904,10 +1400,22 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("PriorFindingsVerificationJson")
+                        .HasColumnType("TEXT");
+
                     b.Property<Guid>("RepositoryId")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("RequirementId")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("ReviewComment")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ReviewRound")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReviewerWorkerId")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Status")
@@ -925,6 +1433,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.Property<string>("Verdict")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("VisualQaRequired")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("WorkerName")
                         .HasColumnType("TEXT");
 
@@ -936,12 +1447,218 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.ToTable("PrReviews", (string)null);
                 });
 
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.QualityGateRun", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BaseSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BlockingReasonsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("DoneEligible")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("EvaluationPhase")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("EvidenceSummaryJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GatesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("HeadSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsStale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("IssueKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("MergeEligible")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OverallDecision")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PipelineStage")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PrNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PrUrl")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("StaleReason")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TaskId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("UpdatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OverallDecision");
+
+                    b.HasIndex("IssueKey", "CreatedAtUtc");
+
+                    b.HasIndex("TaskId", "HeadSha");
+
+                    b.ToTable("QualityGateRuns", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.ReviewFinding", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AcceptanceCriterion")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AffectedFilesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BaseSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Evidence")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("FindingCode")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("HeadSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("IssueKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Mandatory")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("PrNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PrReviewId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolutionStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolvedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolvedByExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolvedHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ReviewRound")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Summary")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TaskId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("UpdatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerificationResult")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerifiedByExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerifiedByReviewerId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ResolutionStatus");
+
+                    b.HasIndex("TaskId", "FindingCode");
+
+                    b.HasIndex("TaskId", "HeadSha");
+
+                    b.HasIndex("TaskId", "ReviewRound");
+
+                    b.ToTable("ReviewFindings", (string)null);
+                });
+
             modelBuilder.Entity("FactoryCentral.Domain.Execution.TaskDelivery", b =>
                 {
                     b.Property<string>("TaskId")
                         .HasColumnType("TEXT");
 
                     b.Property<Guid>("AgentRunId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BlockedReason")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Branch")
@@ -959,11 +1676,35 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DeployedCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DeployedVerifiedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("IssueKey")
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("LatestGateDecision")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LatestGateRunId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LatestVisualQaRunId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("MaxRetryLimit")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("MergeCommitSha")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("MergedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PipelineStage")
                         .HasColumnType("TEXT");
 
                     b.Property<int>("PrNumber")
@@ -983,6 +1724,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
 
                     b.Property<Guid>("RepositoryId")
                         .HasColumnType("TEXT");
+
+                    b.Property<int>("RetryCount")
+                        .HasColumnType("INTEGER");
 
                     b.Property<Guid>("WorkerId")
                         .HasColumnType("TEXT");
@@ -1226,6 +1970,261 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.ToTable("TaskExecutions", (string)null);
                 });
 
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.VisualQaRun", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ApiFailuresJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ArtifactDir")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BaseSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CompletedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ConsoleErrorsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignArtifactId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignArtifactSource")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DeveloperWorkerId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DeviationsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("FailedCases")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("FailureReasonsJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("HeadSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IndependentReview")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("IsStale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("IssueKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgeCommit")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PassedCases")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PrNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReferenceSha256")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReviewerId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ScreenshotManifestJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SpecSha256")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StaleReason")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Summary")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TargetName")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TaskId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("TotalCases")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("UpdatedAtUtc")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerifierScriptSha256")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VisualChecksJson")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Status");
+
+                    b.HasIndex("IssueKey", "CreatedAtUtc");
+
+                    b.HasIndex("TaskId", "HeadSha");
+
+                    b.ToTable("VisualQaRuns", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Requirements.GreenfieldIntakeRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ApprovalJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CorrelationToken")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("DependencyLinkCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("DiscoveredAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("ExecutionEligible")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GitHubBlobUrl")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GitHubCommitSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GitHubPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgeCommit")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("KnowledgeRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Objective")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("OnboardingStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectName")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PromotedRequirementId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("PromotedVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ProvenanceDetail")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("ProvenanceVerified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PublisherIdentity")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("TaskCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UpdatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("WaveCount")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProjectId");
+
+                    b.HasIndex("RequirementId", "Version")
+                        .IsUnique();
+
+                    b.ToTable("GreenfieldIntakes", (string)null);
+                });
+
             modelBuilder.Entity("FactoryCentral.Domain.Requirements.IncomingRequirement", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1310,9 +2309,36 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ResolvedSourceBranch")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolvedSourceCommit")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResolvedSourceRepository")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("ReviewedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReviewedDryRunFingerprint")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReviewedMappingDigest")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReviewedPlanDigest")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("SchemaVersion")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceBranch")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("main");
 
                     b.Property<string>("SourceCommit")
                         .IsRequired()
@@ -1334,6 +2360,12 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<string>("UnifiedStatus")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("Ready for Review");
 
                     b.Property<long>("UpdatedAtUtc")
                         .HasColumnType("INTEGER");
@@ -1357,6 +2389,409 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("IncomingRequirements", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Requirements.JiraSyncOutbox", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ExpectedBlobSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ExpectedHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastObservedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastPublishedHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastPublishedPayloadJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("LastSyncedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("MappedTaskCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("MergeCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PendingHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PendingPayloadJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProvisioningState")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TargetPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UpdatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("VerifiedLinkCount")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProjectId", "RequirementId", "RequirementVersion")
+                        .IsUnique();
+
+                    b.ToTable("JiraSyncOutbox", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Requirements.KnowledgeSyncJob", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ChangedSectionsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CompletedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAt")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ExecutionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraSyncError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraSyncStatus")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraTicketId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgeCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("KnowledgePullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KnowledgePullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("MergeCommitSha")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("NextRetryAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PagesStatus")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("PagesVerified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProposalId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Repository")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("RepositoryId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("RetryCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SummaryNote")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TaskId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TriggerSource")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UpdatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RepositoryId", "CreatedAt");
+
+                    b.HasIndex("Status", "NextRetryAtUtc");
+
+                    b.HasIndex("ProjectId", "Repository", "MergeCommitSha")
+                        .IsUnique();
+
+                    b.ToTable("KnowledgeSyncJobs", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Requirements.ProjectMetadataOutbox", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ExpectedBlobSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ExpectedHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastPublishedHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastPublishedPayloadJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("LastSyncedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("MergeCommitSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("NextRetryAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PendingHash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PendingPayloadJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("PullRequestUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TargetPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UpdatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProjectId")
+                        .IsUnique();
+
+                    b.ToTable("ProjectMetadataOutbox", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Requirements.ProjectOnboardingCheckpoint", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("AllowPublicJiraUrl")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("AllowPublicSourceUrl")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("AllowPublicStatusDisclosure")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("CreatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GitHubBranch")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GitHubCanonicalUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("GitHubCredentialId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GitHubHeadSha")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("GitHubInitializeReadme")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GitHubMode")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("GitHubNumericId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GitHubOwner")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GitHubRepo")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("GitHubVerified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GitHubVisibility")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraBaseUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraIssueTypesJson")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraLeadAccountId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("JiraMappingId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraMode")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraProjectId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraProjectKey")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraProjectName")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraProjectTypeKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("JiraTemplateKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("JiraVerified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("KnowledgeSourceId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("LocalProjectConfigId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PendingOperation")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ProjectId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ReceiptJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("UpdatedAtUtc")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ProjectId")
+                        .IsUnique();
+
+                    b.ToTable("ProjectOnboardingCheckpoints", (string)null);
                 });
 
             modelBuilder.Entity("FactoryCentral.Domain.Requirements.RequirementJiraMapping", b =>
@@ -2109,6 +3544,24 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .HasFilter("\"IsArchived\" = 0");
 
                     b.ToTable("WorkerTemplates", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Deployment.DeploymentJob", b =>
+                {
+                    b.HasOne("FactoryCentral.Domain.Deployment.DeploymentConfiguration", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Deployment.DeploymentSecret", b =>
+                {
+                    b.HasOne("FactoryCentral.Domain.Deployment.DeploymentConfiguration", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 #pragma warning restore 612, 618
         }

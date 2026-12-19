@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using FactoryCentral.Application.Contracts;
 using FactoryCentral.Domain.Requirements;
+using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.Jira;
 using FactoryCentral.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -42,11 +43,16 @@ public sealed class JiraProvisionerService
 {
     private readonly IDbContextFactory<FactoryCentralDbContext> _dbFactory;
     private readonly JiraRestClient _jira;
+    private readonly VisualTargetResolver? _visualTargets;
 
-    public JiraProvisionerService(IDbContextFactory<FactoryCentralDbContext> dbFactory, JiraRestClient jira)
+    public JiraProvisionerService(
+        IDbContextFactory<FactoryCentralDbContext> dbFactory,
+        JiraRestClient jira,
+        VisualTargetResolver? visualTargets = null)
     {
         _dbFactory = dbFactory;
         _jira = jira;
+        _visualTargets = visualTargets;
     }
 
     public async Task<ProvisioningResult> ProvisionAsync(
@@ -54,6 +60,17 @@ public sealed class JiraProvisionerService
         ParsedApprovedRequirement parsed,
         CancellationToken ct = default)
     {
+        if (_visualTargets is not null)
+        {
+            try
+            {
+                await _visualTargets.EnsureDesignArtifactForRequirementAsync(requirement, ct);
+            }
+            catch
+            {
+                // Non-fatal here; VisualTargetResolver also persists/verifies fail-closed on task execution/QA
+            }
+        }
         var opts = _jira.ResolveOptions();
         if (!JiraRestClient.IsConfigured(opts))
         {
@@ -271,14 +288,93 @@ public sealed class JiraProvisionerService
             }
         }
 
+        // 3. When revising an existing requirement (Version > 1), remove obsolete outward dependency links between managed tickets
+        if (parsed.Version > 1)
+        {
+            var expectedEdges = new HashSet<(string Blocker, string Blocked)>(
+                TupleOrdinalIgnoreCaseComparer.Instance);
+            foreach (var task in parsed.Tasks)
+            {
+                var blockedKey = taskTicketMap[task.Id].JiraIssueKey;
+                foreach (var depTaskId in task.DependsOn)
+                {
+                    expectedEdges.Add((taskTicketMap[depTaskId].JiraIssueKey, blockedKey));
+                }
+            }
+
+            var managedKeys = await db.RequirementJiraTickets.AsNoTracking()
+                .Where(t => t.RequirementId == parsed.RequirementId && t.TaskId != "__EPIC__")
+                .Select(t => t.JiraIssueKey)
+                .ToListAsync(ct);
+            var managedKeySet = managedKeys
+                .Concat(taskTicketMap.Values.Select(t => t.JiraIssueKey))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var ticket in taskTicketMap.Values)
+            {
+                if (!blockerLinksCache.TryGetValue(ticket.JiraIssueKey, out var links))
+                {
+                    var (linksFound, fetchedLinks, linksErr) = await _jira.GetIssueLinksAsync(ticket.JiraIssueKey, opts, ct);
+                    if (!linksFound)
+                    {
+                        var msg = $"Failed reading Jira links for {ticket.JiraIssueKey} during revision cleanup: {linksErr}";
+                        await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
+                        await RecordEventAsync(requirement, "dependency_link_failed", false, msg, ticket.JiraIssueKey, ct);
+                        return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
+                            createdCount, reconciledCount, linkedCount, msg, RetryEligible: true, alreadyProvisionedCount, linksRepairedCount);
+                    }
+                    links = fetchedLinks;
+                    blockerLinksCache[ticket.JiraIssueKey] = links;
+                }
+
+                var obsoleteOutward = links
+                    .Where(l => string.Equals(l.LinkTypeName, mapping.DependencyLinkType, StringComparison.OrdinalIgnoreCase) &&
+                                !string.IsNullOrWhiteSpace(l.OutwardIssueKey) &&
+                                managedKeySet.Contains(l.OutwardIssueKey) &&
+                                !expectedEdges.Contains((ticket.JiraIssueKey, l.OutwardIssueKey)))
+                    .ToList();
+
+                foreach (var obs in obsoleteOutward)
+                {
+                    var (delOk, delErr) = await _jira.DeleteIssueLinkAsync(obs.LinkId, opts, ct);
+                    if (!delOk)
+                    {
+                        var msg = $"Failed deleting obsolete Jira link {obs.LinkId} ({ticket.JiraIssueKey}->{obs.OutwardIssueKey}): {delErr}";
+                        await SetStateAsync(requirement.Id, RequirementProcessingState.RetryPending, msg, ct);
+                        await RecordEventAsync(requirement, "dependency_link_failed", false, msg, obs.LinkId, ct);
+                        return new ProvisioningResult(false, RequirementProcessingState.RetryPending,
+                            createdCount, reconciledCount, linkedCount, msg, RetryEligible: true, alreadyProvisionedCount, linksRepairedCount);
+                    }
+                    links.Remove(obs);
+                    linksRepairedCount++;
+                    await RecordEventAsync(requirement, "dependency_removed_on_revision", true,
+                        $"Removed obsolete dependency link {ticket.JiraIssueKey} {mapping.DependencyLinkType} {obs.OutwardIssueKey} (id={obs.LinkId}) in v{parsed.Version}.",
+                        obs.LinkId, ct);
+                }
+            }
+        }
+
         // Apply supersession linkage if this version supersedes earlier approved versions
         if (parsed.Version > 1)
         {
             var priorReqs = await db.IncomingRequirements
                 .Where(r => r.RequirementId == parsed.RequirementId && r.Version < parsed.Version && r.SupersededByVersion == null)
                 .ToListAsync(ct);
+            var supNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             foreach (var oldReq in priorReqs)
+            {
                 oldReq.SupersededByVersion = parsed.Version;
+                oldReq.UpdatedAtUtc = supNow;
+                db.RequirementSyncEvents.Add(new RequirementSyncEvent
+                {
+                    RequirementId = oldReq.RequirementId,
+                    RequirementVersion = oldReq.Version,
+                    EventType = "requirement_superseded",
+                    State = "Succeeded",
+                    Message = $"Superseded by v{parsed.Version}.",
+                    ReceiptJson = parsed.PayloadHash
+                });
+            }
             if (priorReqs.Count > 0)
                 await db.SaveChangesAsync(ct);
         }
@@ -326,18 +422,84 @@ public sealed class JiraProvisionerService
             requirement.ProjectId, requirement.RequirementId, requirement.Version, taskId);
         var correlationLabel = $"{mapping.CorrelationLabelPrefix}{correlationKey}";
 
-        // 1. Check local database mapping
+        // 1. Check local database mapping for this exact version
         var existingLocal = await db.RequirementJiraTickets.AsNoTracking()
             .FirstOrDefaultAsync(t =>
                 t.RequirementId == requirement.RequirementId &&
                 t.RequirementVersion == requirement.Version &&
                 t.TaskId == taskId, ct);
         if (existingLocal is not null)
-            return (true, false, false, existingLocal, null);
+        {
+            if (requirement.Version <= 1)
+                return (true, false, false, existingLocal, null);
+
+            var alreadyUpdated = await db.RequirementSyncEvents.AsNoTracking()
+                .AnyAsync(e =>
+                    e.RequirementId == requirement.RequirementId &&
+                    e.RequirementVersion == requirement.Version &&
+                    e.EventType == "jira_ticket_updated" &&
+                    e.State == "Succeeded" &&
+                    e.ReceiptJson == existingLocal.JiraIssueKey, ct);
+            if (alreadyUpdated)
+                return (true, false, false, existingLocal, null);
+
+            var retryReconcile = await ReconcileExistingJiraIssueAsync(
+                db, requirement, mapping, taskId, correlationKey, correlationLabel,
+                existingLocal.JiraIssueId, existingLocal.JiraIssueKey, existingLocal.JiraBrowseUrl,
+                existingLocal.IssueType, summary, description, baseLabels, components,
+                priorVersion: null, persistTicket: false, existingTicket: existingLocal, opts, ct);
+            return retryReconcile;
+        }
+
+        // 1b. For requirement revisions (vN where N > 1), reconcile surviving prior-version Jira ticket in-place (never duplicate)
+        if (requirement.Version > 1)
+        {
+            var priorTicket = await db.RequirementJiraTickets.AsNoTracking()
+                .Where(t =>
+                    t.RequirementId == requirement.RequirementId &&
+                    t.RequirementVersion < requirement.Version &&
+                    t.TaskId == taskId)
+                .OrderByDescending(t => t.RequirementVersion)
+                .FirstOrDefaultAsync(ct);
+            if (priorTicket is not null)
+            {
+                return await ReconcileExistingJiraIssueAsync(
+                    db, requirement, mapping, taskId, correlationKey, correlationLabel,
+                    priorTicket.JiraIssueId, priorTicket.JiraIssueKey, priorTicket.JiraBrowseUrl,
+                    priorTicket.IssueType, summary, description, baseLabels, components,
+                    priorVersion: priorTicket.RequirementVersion, persistTicket: true, existingTicket: null, opts, ct);
+            }
+        }
 
         // 2. Reconcile against Jira before issuing POST /issue to handle crash/restart or partial failure
         var jql = $"project = \"{mapping.JiraProjectKey}\" AND labels = \"{correlationLabel}\"";
         var matches = await _jira.SearchIssuesAsync(jql, 5, opts, ct);
+        if (matches.Count == 0 && requirement.Version > 1)
+        {
+            for (var prevVer = requirement.Version - 1; prevVer >= 1; prevVer--)
+            {
+                var prevKey = CanonicalJsonHasher.ComputeCorrelationKey(
+                    requirement.ProjectId, requirement.RequirementId, prevVer, taskId);
+                var prevLabel = $"{mapping.CorrelationLabelPrefix}{prevKey}";
+                var prevJql = $"project = \"{mapping.JiraProjectKey}\" AND labels = \"{prevLabel}\"";
+                var prevMatches = await _jira.SearchIssuesAsync(prevJql, 5, opts, ct);
+                if (prevMatches.Count > 1)
+                {
+                    matches = prevMatches;
+                    break;
+                }
+                if (prevMatches.Count == 1)
+                {
+                    var foundPrev = prevMatches[0];
+                    return await ReconcileExistingJiraIssueAsync(
+                        db, requirement, mapping, taskId, correlationKey, correlationLabel,
+                        foundPrev.Id, foundPrev.Key, foundPrev.BrowseUrl, foundPrev.IssueType,
+                        summary, description, baseLabels, components,
+                        priorVersion: prevVer, persistTicket: true, existingTicket: null, opts, ct);
+                }
+            }
+        }
+
         if (matches.Count > 1)
         {
             var msg = $"Ambiguous Jira state for {taskId} ({correlationLabel}): found {matches.Count} matching issues ({string.Join(", ", matches.Select(m => m.Key))}). Operator intervention required.";
@@ -350,6 +512,15 @@ public sealed class JiraProvisionerService
         if (matches.Count == 1)
         {
             var reconciled = matches[0];
+            if (requirement.Version > 1)
+            {
+                return await ReconcileExistingJiraIssueAsync(
+                    db, requirement, mapping, taskId, correlationKey, correlationLabel,
+                    reconciled.Id, reconciled.Key, reconciled.BrowseUrl, reconciled.IssueType,
+                    summary, description, baseLabels, components,
+                    priorVersion: null, persistTicket: true, existingTicket: null, opts, ct);
+            }
+
             if (reconciled.Labels.Contains(mapping.ReadyForAiLabel, StringComparer.OrdinalIgnoreCase))
             {
                 var warn = $"Manual review gate warning: reconciled issue {reconciled.Key} unexpectedly carries ready-for-ai label '{mapping.ReadyForAiLabel}'.";
@@ -429,6 +600,95 @@ public sealed class JiraProvisionerService
             $"Created {issueType} {created.Key} for {taskId} in review status '{initialStatus}' (manual gate preserved).",
             created.Key, ct);
         return (true, true, false, persisted, null);
+    }
+
+    private async Task<(bool Success, bool Created, bool Reconciled, RequirementJiraTicket? Ticket, ProvisioningResult? FailureResult)>
+        ReconcileExistingJiraIssueAsync(
+            FactoryCentralDbContext db,
+            IncomingRequirement requirement,
+            RequirementJiraMapping mapping,
+            string taskId,
+            string correlationKey,
+            string correlationLabel,
+            string jiraIssueId,
+            string jiraIssueKey,
+            string? browseUrl,
+            string issueType,
+            string summary,
+            string description,
+            string[] baseLabels,
+            string[] components,
+            int? priorVersion,
+            bool persistTicket,
+            RequirementJiraTicket? existingTicket,
+            JiraConnectionOptions opts,
+            CancellationToken ct)
+    {
+        var (exists, liveIssue, getErr) = await _jira.GetIssueAsync(jiraIssueKey, opts, ct);
+        if (!exists || liveIssue is null)
+        {
+            var notFound = getErr?.Contains("not found", StringComparison.OrdinalIgnoreCase) == true;
+            var nextState = notFound
+                ? RequirementProcessingState.ManualInterventionRequired
+                : RequirementProcessingState.RetryPending;
+            var msg = $"Cannot reconcile surviving Jira issue {jiraIssueKey} for {taskId} (v{requirement.Version}): {getErr ?? "issue unavailable"}.";
+            await SetStateAsync(requirement.Id, nextState, msg, ct);
+            await RecordEventAsync(requirement, "jira_update_failed", false, msg, jiraIssueKey, ct);
+            return (false, false, false, null,
+                new ProvisioningResult(false, nextState, 0, 0, 0, msg, RetryEligible: !notFound));
+        }
+
+        var mergedLabels = liveIssue.Labels
+            .Concat(baseLabels)
+            .Append(correlationLabel)
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Select(l => l.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var (updOk, updTransient, updErr) = await _jira.UpdateIssueAsync(
+            jiraIssueKey, summary, description, mergedLabels, components, opts, ct);
+        if (!updOk)
+        {
+            var nextState = updTransient ? RequirementProcessingState.RetryPending : RequirementProcessingState.Blocked;
+            var msg = updErr ?? $"Jira update failed for {jiraIssueKey}.";
+            await SetStateAsync(requirement.Id, nextState, msg, ct);
+            await RecordEventAsync(requirement, "jira_update_failed", false, msg, jiraIssueKey, ct);
+            return (false, false, false, null,
+                new ProvisioningResult(false, nextState, 0, 0, 0, msg, RetryEligible: updTransient));
+        }
+
+        var persisted = existingTicket ?? await PersistTicketAsync(
+            db,
+            requirement,
+            taskId,
+            correlationKey,
+            string.IsNullOrWhiteSpace(liveIssue.Id) ? jiraIssueId : liveIssue.Id,
+            liveIssue.Key,
+            string.IsNullOrWhiteSpace(liveIssue.BrowseUrl) ? (browseUrl ?? _jira.BrowseUrlFor(opts, liveIssue.Key)) : liveIssue.BrowseUrl,
+            string.IsNullOrWhiteSpace(liveIssue.IssueType) ? issueType : liveIssue.IssueType,
+            liveIssue.Status,
+            ct);
+
+        var verNote = priorVersion.HasValue ? $" (v{priorVersion.Value} -> v{requirement.Version})" : $" (v{requirement.Version})";
+        await RecordEventAsync(requirement, "jira_ticket_updated", true,
+            $"Updated existing {persisted.IssueType} {persisted.JiraIssueKey} for {taskId}{verNote} without duplicating ticket.",
+            persisted.JiraIssueKey, ct);
+        return (true, false, true, persisted, null);
+    }
+
+    private sealed class TupleOrdinalIgnoreCaseComparer : IEqualityComparer<(string Blocker, string Blocked)>
+    {
+        public static readonly TupleOrdinalIgnoreCaseComparer Instance = new();
+
+        public bool Equals((string Blocker, string Blocked) x, (string Blocker, string Blocked) y) =>
+            string.Equals(x.Blocker, y.Blocker, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Blocked, y.Blocked, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Blocker, string Blocked) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Blocker),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Blocked));
     }
 
     private static async Task<RequirementJiraTicket> PersistTicketAsync(
@@ -689,6 +949,34 @@ public sealed class JiraProvisionerService
         sb.AppendLine("Testing Instructions:");
         foreach (var ts in task.Tests) sb.AppendLine($"- {ts}");
         foreach (var gts in parsed.TestingRequirements) sb.AppendLine($"- [Suite] {gts}");
+        var parsedPayloadSnapshot = JsonSerializer.Serialize(new
+        {
+            projectName = parsed.ProjectName,
+            title = parsed.Title,
+            objective = parsed.Objective,
+            scope = parsed.Scope,
+            outOfScope = parsed.OutOfScope,
+            functionalRequirements = parsed.FunctionalRequirements,
+            technicalRequirements = parsed.TechnicalRequirements,
+            impactedModules = parsed.ImpactedModules,
+            newModules = parsed.NewModules,
+            acceptanceCriteria = parsed.AcceptanceCriteria,
+            testingRequirements = parsed.TestingRequirements,
+            tasks = new[] { new { title = task.Title, description = task.Description, scope = task.Scope, technicalRequirements = task.TechnicalRequirements, acceptanceCriteria = task.AcceptanceCriteria } }
+        }, FactoryJson.Options);
+        var designIntent = DesignIntentExtractor.Extract(
+            parsed.ProjectId, parsed.RequirementId, parsed.Version, parsed.PayloadHash, parsedPayloadSnapshot,
+            taskSummary: task.Title, taskDescription: task.Description);
+        if (designIntent.IsUiProject)
+        {
+            var shortHash = parsed.PayloadHash.Length >= 8 ? parsed.PayloadHash[..8] : parsed.PayloadHash;
+            sb.AppendLine();
+            sb.AppendLine("Immutable UI/UX Design Reference:");
+            sb.AppendLine($"- Design Artifact ID: DES-{parsed.RequirementId}-v{parsed.Version}-{shortHash}");
+            sb.AppendLine($"- Brand Identity: {designIntent.BrandName} ({designIntent.AppArchetype}, layout={designIntent.LayoutArchitecture}, themes={string.Join("/", designIntent.SupportedThemes)})");
+            sb.AppendLine($"- Expected Screens: {string.Join(", ", designIntent.Screens.Select(s => $"{s.Label} ({s.Path})"))}");
+            sb.AppendLine($"- Core Components: {string.Join(", ", designIntent.Components.Select(c => c.Name))}");
+        }
         sb.AppendLine();
         sb.AppendLine("Manual Review Gate: Review requirements, dependencies and acceptance criteria in Jira before marking Ready for AI.");
         return sb.ToString();

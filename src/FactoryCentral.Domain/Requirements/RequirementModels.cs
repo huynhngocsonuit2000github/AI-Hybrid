@@ -56,7 +56,11 @@ public class IncomingRequirement
     public string ProjectId { get; set; } = string.Empty;
     public string SchemaVersion { get; set; } = "2.0";
     public string SourceRepository { get; set; } = string.Empty;
+    public string SourceBranch { get; set; } = "main";
     public string SourceCommit { get; set; } = string.Empty;
+    public string? ResolvedSourceRepository { get; set; }
+    public string? ResolvedSourceBranch { get; set; }
+    public string? ResolvedSourceCommit { get; set; }
     public string KnowledgeCommit { get; set; } = string.Empty;
     public int KnowledgeRevision { get; set; }
     public int? PublicationPrNumber { get; set; }
@@ -75,6 +79,11 @@ public class IncomingRequirement
     public RequirementValidationStatus ValidationStatus { get; set; } = RequirementValidationStatus.Pending;
     public string ValidationErrorsJson { get; set; } = "[]";
     public RequirementProcessingState ProcessingState { get; set; } = RequirementProcessingState.Discovered;
+    public string UnifiedStatus { get; set; } = "Ready for Review";
+    public string? ReviewedDryRunFingerprint { get; set; }
+    public string? ReviewedMappingDigest { get; set; }
+    public string? ReviewedPlanDigest { get; set; }
+    public long? ReviewedAtUtc { get; set; }
     public int? SupersededByVersion { get; set; }
     public int? SupersedesVersion { get; set; }
     public int TaskCount { get; set; }

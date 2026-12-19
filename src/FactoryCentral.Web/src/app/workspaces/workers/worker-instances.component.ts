@@ -7,11 +7,12 @@ import { RealtimeService } from '../../core/realtime.service';
 import { ManagedWorkerDto, TemplateWrapperDto } from '../../core/models';
 import { DetailDrawerComponent } from '../../shared/detail-drawer.component';
 import { StatusBadgeComponent } from '../../shared/status-badge.component';
+import { WorkerQuotaCellComponent } from '../../shared/worker-quota-cell.component';
 
 @Component({
   selector: 'fc-worker-instances',
   standalone: true,
-  imports: [FormsModule, RouterLink, DetailDrawerComponent, StatusBadgeComponent],
+  imports: [FormsModule, RouterLink, DetailDrawerComponent, StatusBadgeComponent, WorkerQuotaCellComponent],
   template: `
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
@@ -23,6 +24,29 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
                 class="px-3 py-1.5 text-xs font-medium rounded bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
           + Provision Worker
         </button>
+      </div>
+
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div class="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60">
+          <div class="text-[11px] uppercase text-zinc-500">Total Workers</div>
+          <div class="text-2xl font-mono font-semibold mt-1">{{ workers().length }}</div>
+          <div class="text-[11px] text-zinc-500 mt-0.5">{{ runningCount() }} running containers</div>
+        </div>
+        <div class="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60">
+          <div class="text-[11px] uppercase text-zinc-500">Busy (Working)</div>
+          <div class="text-2xl font-mono font-semibold mt-1 text-sky-600">{{ busyCount() }}</div>
+          <div class="text-[11px] text-zinc-500 mt-0.5">Active execution or claim</div>
+        </div>
+        <div class="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60">
+          <div class="text-[11px] uppercase text-zinc-500">Free (Ready & Idle)</div>
+          <div class="text-2xl font-mono font-semibold mt-1 text-emerald-600">{{ freeCount() }}</div>
+          <div class="text-[11px] text-zinc-500 mt-0.5">Authenticated & idle in pool</div>
+        </div>
+        <div class="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60">
+          <div class="text-[11px] uppercase text-zinc-500">Paused / Offline</div>
+          <div class="text-2xl font-mono font-semibold mt-1 text-amber-600">{{ unavailableCount() }}</div>
+          <div class="text-[11px] text-zinc-500 mt-0.5">Stopped, paused, or unready</div>
+        </div>
       </div>
 
       <div class="flex items-center gap-3">
@@ -47,7 +71,9 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
               <th class="px-4 py-2.5 font-medium">Name / Template</th>
               <th class="px-4 py-2.5 font-medium">Docker Status</th>
               <th class="px-4 py-2.5 font-medium">AI Auth</th>
+              <th class="px-4 py-2.5 font-medium">AI Quota</th>
               <th class="px-4 py-2.5 font-medium">Pool</th>
+              <th class="px-4 py-2.5 font-medium">Workload</th>
               <th class="px-4 py-2.5 font-medium">SSH Endpoint</th>
               <th class="px-4 py-2.5 font-medium text-right">Controls</th>
             </tr>
@@ -66,21 +92,35 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
                     <div class="text-[10px] font-mono text-zinc-400 mt-0.5 truncate max-w-[140px]">{{ w.safeAccountLabel }}</div>
                   }
                 </td>
+                <td class="px-4 py-2.5" (click)="$event.stopPropagation()">
+                  <fc-worker-quota-cell [observation]="w.aiObservation"></fc-worker-quota-cell>
+                </td>
                 <td class="px-4 py-3" (click)="$event.stopPropagation()">
                   @if (w.inPool) {
-                    @if (w.isPaused) {
-                      <fc-status-badge status="Paused" label="Paused"></fc-status-badge>
-                    } @else if (w.isDraining) {
-                      <fc-status-badge status="Draining" label="Draining"></fc-status-badge>
-                    } @else if (!w.schedulingEnabled) {
-                      <fc-status-badge status="Stopped" label="Disabled"></fc-status-badge>
-                    } @else if (w.runtimeState !== 'Running' || w.authState !== 'Authenticated') {
-                      <fc-status-badge status="Warning" [label]="w.runtimeState !== 'Running' ? 'Runtime Offline' : 'Auth Unknown'"></fc-status-badge>
-                    } @else {
-                      <fc-status-badge status="Ready" label="Dispatch Ready"></fc-status-badge>
-                    }
+                    <div class="space-y-1">
+                      <div class="flex flex-wrap items-center gap-1">
+                        <fc-status-badge [status]="w.schedulingState || (w.isPaused ? 'Paused' : (w.isDraining ? 'Draining' : (w.schedulingEnabled ? 'Enabled' : 'Disabled')))"
+                                         [label]="'Sched: ' + (w.schedulingState || (w.schedulingEnabled ? 'Enabled' : 'Disabled'))"></fc-status-badge>
+                        <fc-status-badge [status]="w.dispatchReady ? 'Dispatch Ready' : (w.eligibilityState || 'Warning')"
+                                         [label]="w.dispatchReady ? 'Dispatch Ready' : (w.eligibilityState || 'Not Ready')"></fc-status-badge>
+                      </div>
+                      @if (!w.dispatchReady && w.eligibilityReason) {
+                        <div class="text-[11px] text-rose-600 dark:text-rose-400 max-w-xs break-words">{{ w.eligibilityReason }}</div>
+                      }
+                    </div>
                   } @else {
                     <button type="button" (click)="registerPool(w)" class="text-xs underline text-zinc-600 dark:text-zinc-400">Register</button>
+                  }
+                </td>
+                <td class="px-4 py-2.5 font-mono text-[11px]">
+                  @if (w.activeExecution) {
+                    <fc-status-badge [status]="w.activeExecution.status" [label]="'Busy · ' + w.activeExecution.issueKey + ' (' + w.activeExecution.status + ')'"></fc-status-badge>
+                  } @else if (w.activeClaim) {
+                    <fc-status-badge status="Coding" [label]="'Busy · ' + w.activeClaim.ownerKind"></fc-status-badge>
+                  } @else if (isFreeWorker(w)) {
+                    <fc-status-badge status="Ready" label="Free (Idle)"></fc-status-badge>
+                  } @else {
+                    <span class="text-zinc-400">Unavailable</span>
                   }
                 </td>
                 <td class="px-4 py-2.5 font-mono text-[11px] text-zinc-500">
@@ -117,7 +157,7 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
                 </td>
               </tr>
             } @empty {
-              <tr><td colspan="6" class="px-4 py-6 text-center text-zinc-500">{{ loading() ? 'Loading workers...' : 'No managed workers found.' }}</td></tr>
+              <tr><td colspan="8" class="px-4 py-6 text-center text-zinc-500">{{ loading() ? 'Loading workers...' : 'No managed workers found.' }}</td></tr>
             }
           </tbody>
         </table>
@@ -193,10 +233,27 @@ export class WorkerInstancesComponent implements OnInit, OnDestroy {
     );
   });
 
+  readonly runningCount = computed(() => this.workers().filter(w => w.runtimeState === 'Running').length);
+  readonly busyCount = computed(() => this.workers().filter(w => !!w.activeExecution || !!w.activeClaim).length);
+  readonly freeCount = computed(() => this.workers().filter(w => this.isFreeWorker(w)).length);
+  readonly unavailableCount = computed(() => Math.max(0, this.workers().length - this.busyCount() - this.freeCount()));
+
+  isFreeWorker(w: ManagedWorkerDto): boolean {
+    return !!w.dispatchReady &&
+      w.inPool &&
+      w.schedulingEnabled &&
+      !w.isPaused &&
+      !w.isDraining &&
+      w.runtimeState === 'Running' &&
+      w.authState === 'Authenticated' &&
+      !w.activeExecution &&
+      !w.activeClaim;
+  }
+
   ngOnInit() {
     this.load();
     this.sub = this.realtime.events$.subscribe(e => {
-      if (e.name.startsWith('workers')) this.load();
+      if (e.name.startsWith('workers') || e.name.startsWith('executions') || e.name.startsWith('queue')) this.load();
     });
   }
 

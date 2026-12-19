@@ -39,6 +39,8 @@ export const routes: Routes = [
   { path: 'requirements/history', component: ReqHistoryComponent },
   { path: 'requirements/mapping', redirectTo: '/control-center/projects', pathMatch: 'full' },
 
+  { path: 'deployments', loadComponent: () => import('./workspaces/deployments/deployments.component').then(m => m.DeploymentsComponent) },
+
   { path: 'settings/general', component: SettingsGeneralComponent },
   { path: 'settings/integrations', component: SettingsIntegrationsComponent },
   { path: 'settings/credentials', redirectTo: '/settings/integrations', pathMatch: 'full' },

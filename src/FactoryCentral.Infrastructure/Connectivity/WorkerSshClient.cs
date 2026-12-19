@@ -11,7 +11,7 @@ using Renci.SshNet.Common;
 
 namespace FactoryCentral.Infrastructure.Connectivity;
 
-public sealed partial class WorkerSshClient
+public partial class WorkerSshClient
 {
     private const int OutputLimit = 1048576;
     private readonly string _apiKey;
@@ -56,7 +56,7 @@ public sealed partial class WorkerSshClient
         return SecretRedactor.Redact(input, all.ToArray());
     }
 
-    public Task<WorkerResult> Run(StoredWorkerRef stored, string? command, string? directory, int timeout,
+    public virtual Task<WorkerResult> Run(StoredWorkerRef stored, string? command, string? directory, int timeout,
         CancellationToken cancelled) => Run(stored, command, directory, null, timeout, cancelled);
 
     public Task<WorkerResult> Publish(StoredWorkerRef stored, string path, byte[] contents, int timeout,
@@ -139,11 +139,11 @@ public sealed partial class WorkerSshClient
         }
     }
 
-    public Task<WorkerResult> RunGit(StoredWorkerRef worker, string command, string input, string? token,
+    public virtual Task<WorkerResult> RunGit(StoredWorkerRef worker, string command, string input, string? token,
         int timeout, CancellationToken cancelled) =>
         Run(worker, command, "/", null, timeout, cancelled, input, token);
 
-    public Task<WorkerResult> RunAgent(StoredWorkerRef worker, string command, string input, int timeout,
+    public virtual Task<WorkerResult> RunAgent(StoredWorkerRef worker, string command, string input, int timeout,
         CancellationToken cancelled) => Run(worker, command, "/", null, timeout, cancelled, input);
 
     private async Task<WorkerResult> Run(StoredWorkerRef stored, string? command, string? directory,

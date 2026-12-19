@@ -8,12 +8,13 @@ import { WORKSPACES } from './navigation';
 import { routes } from '../app.routes';
 
 describe('Factory Central V2.1 Simplified Navigation', () => {
-  it('defines the 5 consolidated top-level sections with clear names and icons', () => {
+  it('defines the workspace sections with clear names and icons', () => {
     expect(WORKSPACES.map(w => w.id)).toEqual([
       'dashboard',
       'workers',
       'control-center',
       'requirements',
+      'deployments',
       'settings'
     ]);
     expect(WORKSPACES.find(w => w.id === 'dashboard')?.items.map(i => i.route)).toEqual(['/dashboard']);
@@ -33,6 +34,7 @@ describe('Factory Central V2.1 Simplified Navigation', () => {
       '/settings/integrations',
       '/settings/logs'
     ]);
+    expect(WORKSPACES.find(w => w.id === 'deployments')?.items.map(i => i.route)).toEqual(['/deployments']);
   });
 
   it('registers routes for every navigation item and detail view while excluding out-of-scope tools', () => {

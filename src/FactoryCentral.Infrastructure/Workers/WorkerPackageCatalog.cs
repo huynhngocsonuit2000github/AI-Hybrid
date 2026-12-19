@@ -71,7 +71,8 @@ public static class WorkerPackageCatalog
             DockerfileSnippet:
                 "RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh && " +
                 "bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /usr/share/dotnet && " +
-                "rm -f /tmp/dotnet-install.sh && dotnet --list-sdks"
+                "bash /tmp/dotnet-install.sh --channel 8.0 --runtime aspnetcore --install-dir /usr/share/dotnet && " +
+                "rm -f /tmp/dotnet-install.sh && dotnet --list-sdks && dotnet --list-runtimes"
         ),
         new(
             Id: "python",
@@ -95,6 +96,21 @@ public static class WorkerPackageCatalog
                 "apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && " +
                 "apt-get install -y --no-install-recommends openssh-server openssh-client && " +
                 "rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd; fi && sshd -V 2>&1 || true"
+        ),
+        new(
+            Id: "chromium",
+            Name: "Chromium Headless Browser",
+            Category: "Verification",
+            Description: "Headless Chromium shared libraries and browser runtime for Angular Karma / Playwright frontend tests.",
+            DependsOn: Array.Empty<string>(),
+            DockerfileSnippet:
+                "RUN apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && " +
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends " +
+                "libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libdrm2 libdbus-1-3 libxcb1 libxkbcommon0 " +
+                "libx11-6 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libatspi2.0-0 && " +
+                "(DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libglib2.0-0t64 libcups2t64 libasound2t64 || " +
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libglib2.0-0 libcups2 libasound2) && " +
+                "rm -rf /var/lib/apt/lists/*"
         )
     };
 

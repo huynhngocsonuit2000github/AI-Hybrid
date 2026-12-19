@@ -1,14 +1,19 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
+import { DeploymentConfiguration, DeploymentJob, DeploymentOptions, DeploymentRuntime, DeploymentTarget } from './deployment.models';
 import {
   AiAccountDto,
   IncomingRequirementDto,
   JiraMappingDto,
+  KnowledgeSyncJobDto,
+  KnowledgeSyncOverviewDto,
   ManagedWorkerDto,
   PoolWorkerView,
   ProjectConfigView,
+  ReconciliationPreviewDto,
   SessionState,
+  PrDeliveryLifecycleDto,
   SyncEventDto,
   TemplateWrapperDto
 } from './models';
@@ -46,8 +51,24 @@ export class ApiService {
     return firstValueFrom(this.http.get<any>('/api/v2/settings'));
   }
 
-  updateGeneralSettings(dispatchPaused: boolean) {
-    return firstValueFrom(this.http.put<any>('/api/v2/settings/general', { dispatchPaused }));
+  updateGeneralSettings(
+    dispatchPaused?: boolean,
+    defaultTaskTimeoutSeconds?: number,
+    autoSyncApprovedRequirements?: boolean,
+    autoMarkReadyForAi?: boolean,
+    concurrencyMode?: string,
+    maxConcurrency?: number,
+    autoApproveDeployments?: boolean
+  ) {
+    return firstValueFrom(this.http.put<any>('/api/v2/settings/general', {
+      dispatchPaused,
+      defaultTaskTimeoutSeconds,
+      autoSyncApprovedRequirements,
+      autoMarkReadyForAi,
+      concurrencyMode,
+      maxConcurrency,
+      autoApproveDeployments
+    }));
   }
 
   saveJiraSettings(payload: { baseUrl: string; cloudId?: string; email: string; apiToken?: string }) {
@@ -239,6 +260,46 @@ export class ApiService {
     return firstValueFrom(this.http.get<ProjectConfigView[]>('/api/v2/projects'));
   }
 
+  listDeployments() {
+    return firstValueFrom(this.http.get<DeploymentTarget[]>('/api/v2/deployments'));
+  }
+
+  saveDeployment(projectId: string, input: DeploymentOptions) {
+    return firstValueFrom(this.http.put<DeploymentConfiguration>(`/api/v2/deployments/projects/${projectId}`, input));
+  }
+
+  saveDeploymentSecret(id: string, name: string, value: string) {
+    return firstValueFrom(this.http.put<void>(`/api/v2/deployments/${id}/secrets/${encodeURIComponent(name)}`, { value }));
+  }
+
+  deploymentHistory(id: string, skip = 0) {
+    return firstValueFrom(this.http.get<DeploymentJob[]>(`/api/v2/deployments/${id}/jobs?skip=${skip}&take=20`));
+  }
+
+  deploymentJob(id: string) {
+    return firstValueFrom(this.http.get<DeploymentJob>(`/api/v2/deployments/jobs/${id}`));
+  }
+
+  deploymentRuntime(id: string) {
+    return firstValueFrom(this.http.get<DeploymentRuntime>(`/api/v2/deployments/${id}/runtime`));
+  }
+
+  queueDeployment(id: string, operation: string, historyJobId?: string) {
+    return firstValueFrom(this.http.post<DeploymentJob>(`/api/v2/deployments/${id}/jobs`, {
+      operation, historyJobId, idempotencyKey: globalThis.crypto?.randomUUID?.()
+    }));
+  }
+
+  decideDeploymentPlan(job: DeploymentJob, decision: 'Approve' | 'Reject') {
+    return firstValueFrom(this.http.post<DeploymentJob>(`/api/v2/deployments/jobs/${job.id}/approval`, {
+      decision, targetCommitSha: job.targetCommitSha
+    }));
+  }
+
+  cancelDeployment(id: string) {
+    return firstValueFrom(this.http.post<void>(`/api/v2/deployments/jobs/${id}/cancel`, {}));
+  }
+
   createProject(payload: any) {
     return firstValueFrom(this.http.post<any>('/api/v1/repositories', payload));
   }
@@ -291,6 +352,14 @@ export class ApiService {
     return firstValueFrom(this.http.get<any>('/api/v2/queue'));
   }
 
+  listDeliveries(projectId?: string, issueKey?: string) {
+    const params = new URLSearchParams();
+    if (projectId) params.set('projectId', projectId);
+    if (issueKey) params.set('issueKey', issueKey);
+    const qs = params.toString();
+    return firstValueFrom(this.http.get<PrDeliveryLifecycleDto[]>(`/api/v2/deliveries${qs ? '?' + qs : ''}`));
+  }
+
   cancelExecution(executionId: string) {
     return firstValueFrom(this.http.post<any>(`/api/v1/jobs/${executionId}/cancel`, {}));
   }
@@ -307,6 +376,30 @@ export class ApiService {
     return firstValueFrom(this.http.get<any>(`/api/v1/change-summaries/${executionId}`));
   }
 
+  getTaskQualityBundle(issueKey: string) {
+    return firstValueFrom(this.http.get<any>(`/api/v2/quality-gates/tasks/${encodeURIComponent(issueKey)}`));
+  }
+
+  evaluateTaskQualityGates(issueKey: string, phase: 'pre_merge' | 'post_deploy' = 'pre_merge') {
+    return firstValueFrom(this.http.post<any>(`/api/v2/quality-gates/tasks/${encodeURIComponent(issueKey)}/evaluate?phase=${phase}`, {}));
+  }
+
+  runTaskVisualQa(issueKey: string) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/quality-gates/tasks/${encodeURIComponent(issueKey)}/visual-qa`, {}));
+  }
+
+  reopenTaskForCorrectiveWork(issueKey: string, reason: string) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/quality-gates/tasks/${encodeURIComponent(issueKey)}/reopen`, { reason }));
+  }
+
+  getQualityGatesOverview() {
+    return firstValueFrom(this.http.get<any>('/api/v2/quality-gates/overview'));
+  }
+
+  getRequirementDesignArtifact(requirementDbId: string) {
+    return firstValueFrom(this.http.get<any>(`/api/v2/requirements/incoming/${encodeURIComponent(requirementDbId)}/design-artifact`));
+  }
+
   // Requirement Sync
   getRequirementOverview(testConnections = false) {
     return firstValueFrom(this.http.get<any>(`/api/v2/requirements/overview?testConnections=${testConnections}`));
@@ -316,8 +409,16 @@ export class ApiService {
     return firstValueFrom(this.http.put<any>('/api/v2/requirements/source', payload));
   }
 
-  triggerRequirementSync(validateOnly: boolean) {
-    return firstValueFrom(this.http.post<any>('/api/v2/requirements/sync', { validateOnly }));
+  triggerRequirementSync(validateOnly: boolean, projectId?: string | null, requirementId?: string | null) {
+    return firstValueFrom(this.http.post<any>('/api/v2/requirements/sync', { validateOnly, projectId: projectId || null, requirementId: requirementId || null }));
+  }
+
+  dryRunIncomingRequirement(id: string) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/requirements/incoming/${id}/dry-run`, {}));
+  }
+
+  syncIncomingRequirement(id: string) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/requirements/incoming/${id}/sync`, {}));
   }
 
   pauseRequirementSync() {
@@ -328,20 +429,27 @@ export class ApiService {
     return firstValueFrom(this.http.post<any>('/api/v2/requirements/resume', {}));
   }
 
-  retryEligibleRequirements() {
-    return firstValueFrom(this.http.post<any>('/api/v2/requirements/retry-eligible', {}));
+  retryEligibleRequirements(projectId?: string | null) {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return firstValueFrom(this.http.post<any>(`/api/v2/requirements/retry-eligible${q}`, {}));
   }
 
-  listIncomingRequirements() {
-    return firstValueFrom(this.http.get<IncomingRequirementDto[]>('/api/v2/requirements/incoming'));
+  listIncomingRequirements(projectId?: string | null) {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return firstValueFrom(this.http.get<IncomingRequirementDto[]>(`/api/v2/requirements/incoming${q}`));
   }
 
   getIncomingRequirementDetail(id: string) {
     return firstValueFrom(this.http.get<any>(`/api/v2/requirements/incoming/${id}`));
   }
 
-  listRequirementEvents(limit = 150) {
-    return firstValueFrom(this.http.get<SyncEventDto[]>(`/api/v2/requirements/events?limit=${limit}`));
+  markRequirementTicketsReadyForAi(id: string, issueKeys: string[]) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/requirements/incoming/${id}/ready-for-ai`, { issueKeys }));
+  }
+
+  listRequirementEvents(limit = 150, projectId?: string | null) {
+    const q = projectId ? `&projectId=${encodeURIComponent(projectId)}` : '';
+    return firstValueFrom(this.http.get<SyncEventDto[]>(`/api/v2/requirements/events?limit=${limit}${q}`));
   }
 
   listJiraMappings() {
@@ -360,5 +468,58 @@ export class ApiService {
 
   deleteJiraMapping(id: string) {
     return firstValueFrom(this.http.delete<void>(`/api/v2/requirement-mappings/${id}`));
+  }
+
+  // Phase 3: Onboarding & Knowledge Metadata Sync
+  discoverOnboarding(refresh = false, sourceId?: string) {
+    const params: string[] = [];
+    if (refresh) params.push('refresh=true');
+    if (sourceId) params.push(`sourceId=${encodeURIComponent(sourceId)}`);
+    const q = params.length > 0 ? `?${params.join('&')}` : '';
+    return firstValueFrom(this.http.get<any>(`/api/v2/onboarding/discover${q}`));
+  }
+
+  verifyOrCreateGitHubOnboarding(payload: any) {
+    return firstValueFrom(this.http.post<any>('/api/v2/onboarding/github/verify-or-create', payload));
+  }
+
+  verifyOrCreateJiraOnboarding(payload: any) {
+    return firstValueFrom(this.http.post<any>('/api/v2/onboarding/jira/verify-or-create', payload));
+  }
+
+  completeOnboarding(payload: any) {
+    return firstValueFrom(this.http.post<any>('/api/v2/onboarding/complete', payload));
+  }
+
+  syncProjectMetadata(projectId: string) {
+    return firstValueFrom(this.http.post<any>(`/api/v2/onboarding/metadata/${encodeURIComponent(projectId)}/sync`, {}));
+  }
+
+  // Knowledge Feedback Loop
+  getKnowledgeSyncOverview(projectId?: string | null, limit = 100) {
+    const params: string[] = [`limit=${limit}`];
+    if (projectId) params.push(`projectId=${encodeURIComponent(projectId)}`);
+    return firstValueFrom(this.http.get<KnowledgeSyncOverviewDto>(`/api/v2/knowledge-sync/overview?${params.join('&')}`));
+  }
+
+  retryKnowledgeSyncJob(jobId: string) {
+    return firstValueFrom(this.http.post<KnowledgeSyncJobDto>(`/api/v2/knowledge-sync/jobs/${jobId}/retry`, {}));
+  }
+
+  verifyKnowledgeSyncPages(jobId: string) {
+    return firstValueFrom(this.http.post<KnowledgeSyncJobDto>(`/api/v2/knowledge-sync/jobs/${jobId}/verify-pages`, {}));
+  }
+
+  previewKnowledgeReconciliation(projectId?: string | null) {
+    const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return firstValueFrom(this.http.get<ReconciliationPreviewDto>(`/api/v2/knowledge-sync/reconcile/preview${q}`));
+  }
+
+  executeKnowledgeReconciliation(projectId?: string | null, mergeCommitShas?: string[]) {
+    return firstValueFrom(this.http.post<{ queued: number; jobs: KnowledgeSyncJobDto[] }>('/api/v2/knowledge-sync/reconcile', {
+      projectId: projectId || null,
+      mergeCommitShas: mergeCommitShas && mergeCommitShas.length > 0 ? mergeCommitShas : null,
+      confirmBackfill: true
+    }));
   }
 }

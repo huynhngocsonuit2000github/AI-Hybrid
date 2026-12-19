@@ -137,7 +137,17 @@ public class TaskDelivery
     public int PrNumber { get; set; }
     public string CreatedAt { get; set; } = string.Empty;
     public string? MergedAt { get; set; }
+    public string? MergeCommitSha { get; set; }
     public string? ClosedWithoutMergeAt { get; set; }
+    public string? PipelineStage { get; set; }
+    public string? LatestGateDecision { get; set; }
+    public string? LatestGateRunId { get; set; }
+    public string? LatestVisualQaRunId { get; set; }
+    public int RetryCount { get; set; }
+    public int MaxRetryLimit { get; set; } = 4;
+    public string? BlockedReason { get; set; }
+    public string? DeployedVerifiedAt { get; set; }
+    public string? DeployedCommitSha { get; set; }
 }
 
 public class PrReview
@@ -164,6 +174,14 @@ public class PrReview
     public string? FixExecutionId { get; set; }
     public string? FixSyncedAt { get; set; }
     public string? BaseSha { get; set; }
+    public int ReviewRound { get; set; } = 1;
+    public string? DeveloperWorkerId { get; set; }
+    public string? ReviewerWorkerId { get; set; }
+    public string? FindingsJson { get; set; }
+    public string? PriorFindingsVerificationJson { get; set; }
+    public bool VisualQaRequired { get; set; }
+    public string? RequirementId { get; set; }
+    public string? PayloadHash { get; set; }
 }
 
 public class PrConflict

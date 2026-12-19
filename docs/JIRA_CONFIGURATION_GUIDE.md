@@ -26,11 +26,11 @@ In **Requirement Sync → Jira Mapping**, create a mapping per application `proj
 
 Click **Validate Jira** on each mapping to query `/rest/api/3/project/{key}`, `/rest/api/3/project/{key}/statuses`, and `/rest/api/3/issueLinkType` dynamically without hardcoding Jira internal IDs.
 
-## 3. Manual Review Gate Enforcement
+## 3. Review Gate & Automation Policies Enforcement
 
-Factory Central guarantees created Jira tickets remain non-executable until a human operator reviews them in Jira:
+Factory Central guarantees created Jira tickets remain non-executable until authorized:
 
-1. `JiraProvisionerService` leaves issues in the Jira project's workflow initial status and never invokes workflow transitions.
-2. Even if configured in `LabelsJson`, `ReadyForAiLabel` is explicitly stripped prior to `POST /rest/api/3/issue`.
-3. Only after human review in Jira adds `ready-for-ai` (or transitions to your n8n trigger state) will existing n8n workflows dispatch `POST /api/v1/tasks/intake` → `POST /api/v1/jobs/execute`.
+1. `JiraProvisionerService` always creates issues in the Jira project's workflow initial status and explicitly strips `ReadyForAiLabel` prior to `POST /rest/api/3/issue`.
+2. When **Auto Sync Approved Requirements** is disabled (default), Dry Run review and manual Sync are required before Jira creation. When enabled, it acts as standing authorization for eligible approved requirements that pass full internal dry-run validation.
+3. When **Auto Mark Ready for AI** is disabled (default), tickets remain in the manual review gate until an operator marks them Ready for AI in Jira or Requirement Sync. When enabled, Factory Central automatically applies `ReadyForAiLabel` to eligible newly provisioned `To Do` task tickets after Jira creation and dependency links succeed (when project execution is enabled), then feeds the existing Jira intake workflow (`JiraTaskPollingService` → `ExecutionOrchestratorService`), while never relabeling historical, rejected, cancelled, or completed tickets.
 4. Before creating any ticket, `JiraProvisionerService` searches Jira via JQL (`labels = "fc-ref-{correlationKey}"`) to reconcile partial failures or lost HTTP responses, halting into `ManualInterventionRequired` if reconciliation is inconclusive.

@@ -25,6 +25,8 @@ export class RealtimeService {
       'requirements.changed',
       'queue.changed',
       'executions.changed',
+      'deployment.changed',
+      'knowledgeSync.updated',
       'system.alert'
     ];
     for (const evt of monitored) {

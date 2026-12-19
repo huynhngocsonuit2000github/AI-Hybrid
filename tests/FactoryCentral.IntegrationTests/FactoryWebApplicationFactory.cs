@@ -11,6 +11,7 @@ public sealed class FactoryWebApplicationFactory : WebApplicationFactory<Program
     public string TempDir { get; } = Path.Combine(Path.GetTempPath(), $"fc-int-{Guid.NewGuid():N}");
     public string ApiKey => "integration-test-runner-key-123456";
     public MockJiraHandler JiraMock { get; } = new();
+    public MockJiraHandler GitHubMock { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -39,6 +40,9 @@ public sealed class FactoryWebApplicationFactory : WebApplicationFactory<Program
         {
             services.AddHttpClient<FactoryCentral.Infrastructure.Jira.JiraRestClient>()
                 .ConfigurePrimaryHttpMessageHandler(() => JiraMock);
+            services.AddSingleton(sp => new FactoryCentral.Infrastructure.GitHub.GitHubClientService(
+                sp.GetRequiredService<FactoryCentral.Infrastructure.Connectivity.WorkerSshClient>(),
+                GitHubMock));
         });
     }
 

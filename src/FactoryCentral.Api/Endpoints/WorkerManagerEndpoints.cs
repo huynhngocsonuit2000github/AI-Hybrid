@@ -6,6 +6,7 @@ using FactoryCentral.Domain.Workers;
 using FactoryCentral.Infrastructure.Connectivity;
 using FactoryCentral.Infrastructure.ControlCenter;
 using FactoryCentral.Infrastructure.Docker;
+using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.Monitoring;
 using FactoryCentral.Infrastructure.Persistence;
 using FactoryCentral.Infrastructure.Providers;
@@ -29,6 +30,7 @@ public static class WorkerManagerEndpoints
             FactoryCentralDbContext db,
             StatsCollector stats,
             ControlCenterStore store,
+            SmartScheduler scheduler,
             IConfiguration cfg,
             CancellationToken ct) =>
         {
@@ -39,14 +41,23 @@ public static class WorkerManagerEndpoints
                 .ToListAsync(ct);
 
             var poolMap = store.ListWorkerPoolEntries().ToDictionary(p => p.WorkerId);
+            var eligibilityMap = await scheduler.EvaluatePoolEligibilityAsync(ct);
             var claimMap = await db.WorkerClaims.AsNoTracking().ToDictionaryAsync(c => c.WorkerId, ct);
             var templateMap = await db.WorkerTemplates.AsNoTracking().ToDictionaryAsync(t => t.Id, ct);
+            var activeExecMap = (await db.TaskExecutions.AsNoTracking()
+                .Where(e => e.WorkerId != null && (e.Status == "Preparing" || e.Status == "Coding" || e.Status == "Verifying" || e.Status == "Delivering"))
+                .ToListAsync(ct))
+                .GroupBy(e => e.WorkerId!.Value)
+                .ToDictionary(g => g.Key, g => g.First());
 
             var result = workers.Select(w =>
             {
                 var metrics = stats.GetWorkerMetrics(w.Id);
-                poolMap.TryGetValue(w.Id, out var pool);
+                var pool = poolMap.TryGetValue(w.Id, out var p) ? p : null;
+                var ai = store.GetWorkerAi(w.Id);
+                eligibilityMap.TryGetValue(w.Id, out var eligibility);
                 claimMap.TryGetValue(w.Id, out var claim);
+                activeExecMap.TryGetValue(w.Id, out var activeExec);
                 var tpl = w.TemplateId.HasValue && templateMap.TryGetValue(w.TemplateId.Value, out var t) ? t : null;
                 var packages = WorkerPackageCatalog.ParseInstalledPackages(w.ConfiguredImage, defaultImage);
 
@@ -82,10 +93,27 @@ public static class WorkerManagerEndpoints
                     createdAtUtc = w.CreatedAtUtc,
                     updatedAtUtc = w.LastHeartbeatUtc ?? w.CreatedAtUtc,
                     inPool = pool is not null,
+                    sshStatus = pool?.SshStatus,
+                    sshDetail = pool?.Detail,
                     schedulingEnabled = pool?.SchedulingEnabled ?? false,
                     isPaused = pool?.IsPaused ?? false,
+                    pausedReason = pool?.PausedReason,
                     isDraining = pool?.IsDraining ?? false,
+                    dispatchReady = eligibility?.DispatchReady ?? false,
+                    schedulingState = eligibility?.SchedulingState ?? "Not In Pool",
+                    eligibilityState = eligibility?.EligibilityState ?? "Not In Pool",
+                    eligibilityReason = eligibility?.Reason ?? "Worker not registered in pool.",
+                    aiSelection = ai.Selection,
+                    aiObservation = ai.Observation,
                     activeClaim = claim is null ? null : new { claim.OwnerKind, claim.OwnerId, claim.AcquiredAtUtc },
+                    activeExecution = activeExec is null ? null : new
+                    {
+                        executionId = activeExec.ExecutionId,
+                        issueKey = activeExec.IssueKey,
+                        executionType = activeExec.ExecutionType,
+                        status = activeExec.Status,
+                        stage = activeExec.Stage
+                    },
                     metrics = metrics is null ? null : new
                     {
                         metrics.CpuPercent,
@@ -318,6 +346,8 @@ public static class WorkerManagerEndpoints
             Guid id,
             FactoryCentralDbContext db,
             ProviderRegistry providers,
+            ControlCenterStore store,
+            ExecutionOrchestratorService orch,
             CancellationToken ct) =>
         {
             var w = await db.Workers.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted, ct);
@@ -330,10 +360,16 @@ public static class WorkerManagerEndpoints
             var probe = await prov.ProbeAsync(wctx, ct);
             if (Enum.TryParse<AuthState>(probe.State, true, out var parsedState))
             {
+                var changed = w.AuthState != parsedState;
                 w.AuthState = parsedState;
                 if (!string.IsNullOrWhiteSpace(probe.AccountLabel))
                     w.SafeAccountLabel = probe.AccountLabel;
                 await db.SaveChangesAsync(ct);
+                if (changed || parsedState == AuthState.Authenticated)
+                {
+                    store.NotifyPoolChanged();
+                    orch.WakeUp();
+                }
             }
             return Results.Ok(new { provider = w.Provider, state = probe.State, accountLabel = probe.AccountLabel, detail = probe.Diagnostic, capabilities = caps });
         });
@@ -365,9 +401,15 @@ public static class WorkerManagerEndpoints
             catch (KeyNotFoundException) { return Results.NotFound(); }
         });
 
-        group.MapPost("/workers/{id:guid}/connection/rotate-key", async (Guid id, WorkerConnectionService conn, CancellationToken ct) =>
+        group.MapPost("/workers/{id:guid}/connection/rotate-key", async (Guid id, WorkerConnectionService conn, ControlCenterStore store, ExecutionOrchestratorService orch, CancellationToken ct) =>
         {
-            try { return Results.Ok(await conn.RotateManagedSshKeyAsync(id, ct)); }
+            try
+            {
+                var res = await conn.RotateManagedSshKeyAsync(id, ct);
+                store.NotifyPoolChanged();
+                orch.WakeUp();
+                return Results.Ok(res);
+            }
             catch (KeyNotFoundException) { return Results.NotFound(); }
             catch (Exception ex) when (ex is InvalidOperationException) { return Results.Conflict(new { error = ex.Message }); }
         });
@@ -379,9 +421,15 @@ public static class WorkerManagerEndpoints
             catch (Exception ex) when (ex is ArgumentException) { return Results.BadRequest(new { error = ex.Message }); }
         });
 
-        group.MapPost("/workers/{id:guid}/connection/test", async (Guid id, ConnectivityTestRequest? req, WorkerConnectionService conn, CancellationToken ct) =>
+        group.MapPost("/workers/{id:guid}/connection/test", async (Guid id, ConnectivityTestRequest? req, WorkerConnectionService conn, ControlCenterStore store, ExecutionOrchestratorService orch, CancellationToken ct) =>
         {
-            try { return Results.Ok(await conn.TestConnectivityAsync(id, req ?? new ConnectivityTestRequest(), ct)); }
+            try
+            {
+                var res = await conn.TestConnectivityAsync(id, req ?? new ConnectivityTestRequest(), ct);
+                store.NotifyPoolChanged();
+                orch.WakeUp();
+                return Results.Ok(res);
+            }
             catch (KeyNotFoundException) { return Results.NotFound(); }
         });
 

@@ -6,9 +6,24 @@
 ChatGPT Discussion → Solution Design → Human Approval → Approved Requirement committed to GitHub (`main`)
     → Factory Central Poller discovers `requirements/approved/{projectId}/{requirementId}/vNNNN.json`
     → Contract V2 Validation + Canonical SHA-256 + Publication Provenance Verification
+    → Internal Dry-Run Validation (manual Dry Run + Sync when Auto Sync is OFF; standing authorization when Auto Sync is ON)
     → Deterministic Jira Provisioning (Epic + Tasks + Dependency Links, initial review status)
-    → Human Review in Jira → Mark Ready for AI → Existing n8n Workflow → Execution Queue → PR
+    → Ready for AI Gate (manual review in Jira/UI when Auto Mark Ready for AI is OFF; automatic Ready for AI labeling on eligible new tasks when Auto Mark Ready for AI is ON)
+    → Jira Intake Workflow → Execution Queue (master Execution Queue Dispatch control) → PR → Review → Merge → Atlas Knowledge Sync
 ```
+
+## Standing Authorization & Automation Policies (`Settings -> General`)
+
+Factory Central supports two independent global automation toggles (both disabled by default to preserve the manual review workflow):
+
+1. **Auto Sync Approved Requirements**:
+   - When enabled, serves as explicit standing operator authorization for eligible approved requirements (`status: "approved"`, non-null valid `approval` metadata, verified GitHub provenance, valid SHA-256 `payloadHash`, active project Jira mapping, and passing internal dry-run validation).
+   - Unapproved proposals, `requirements/drafts/`, invalid schemas, untrusted provenance, and missing project mappings are never authorized and never trigger Jira creation.
+   - Removes only the manual Dry Run and Sync button clicks; all validation, provenance, idempotency, and dependency checks remain mandatory.
+2. **Auto Mark Ready for AI**:
+   - When enabled, automatically applies the project's configured `ReadyForAiLabel` (default `ready-for-ai`) to eligible newly provisioned `To Do` task tickets after Jira creation and dependency linking succeed, subject to project execution policy (`IsExecutionEnabled = true`).
+   - Historical, superseded, rejected, cancelled, completed, Epic, or already-worked tickets are never relabeled automatically.
+   - **Execution Queue Dispatch** remains the master control for starting queued development jobs; pausing dispatch does not interrupt currently running jobs.
 
 ## Public Repository Layout (`huynhngocsonuit2000github/application-factory-knowledge`)
 

@@ -41,13 +41,15 @@ public sealed record GitHubCommitProvenance(
     bool? FileAbsentInMergeParent = null,
     string? PullRequestHeadFileBlobSha = null);
 
-public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposable
+public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessageHandler? httpHandler = null) : IDisposable
 {
-    private readonly HttpClient _http = new(new HttpClientHandler
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false
-    })
+    private readonly HttpClient _http = new(
+        httpHandler ?? new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false
+        },
+        disposeHandler: httpHandler is null)
     {
         Timeout = TimeSpan.FromSeconds(25)
     };
@@ -163,7 +165,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<(bool Exists, string? HeadSha, string? Error)> VerifyRemoteBranch(
-        string repoUrl, string branch, string? token, CancellationToken cancellation)
+        string repoUrl, string branch, string? token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return (false, null, "Invalid GitHub repository URL.");
@@ -172,7 +174,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
             var escapedBranch = string.Join("/", branch.Split('/').Select(Uri.EscapeDataString));
             using var request = NewRequest(HttpMethod.Get,
                 $"https://api.github.com/repos/{owner}/{repo}/git/ref/heads/{escapedBranch}", token);
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 return (false, null, null);
@@ -191,7 +193,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<(bool Found, string? PrUrl, int? PrNumber, string? Error)> FindOpenPullRequest(
-        string repoUrl, string headBranch, string baseBranch, string token, CancellationToken cancellation)
+        string repoUrl, string headBranch, string baseBranch, string token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return (false, null, null, "Invalid GitHub repository URL.");
@@ -201,7 +203,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
             var baseParam = Uri.EscapeDataString(baseBranch);
             using var request = NewRequest(HttpMethod.Get,
                 $"https://api.github.com/repos/{owner}/{repo}/pulls?state=open&head={headParam}&base={baseParam}", token);
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (!response.IsSuccessStatusCode)
                 return (false, null, null, RedactMessage(ExtractMessage(body) ?? $"GitHub returned HTTP {(int)response.StatusCode}.", token));
@@ -224,12 +226,12 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
 
     public async Task<(bool Success, string? PrUrl, int? PrNumber, string? HeadSha, bool Duplicate, string Message)>
         CreateDraftPullRequest(string repoUrl, string title, string headBranch, string baseBranch, string? prBody,
-            string token, CancellationToken cancellation, bool draft = true)
+            string token, CancellationToken cancellation, bool draft = true, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return (false, null, null, null, false, "Invalid GitHub repository URL.");
 
-        var (exists, remoteSha, branchErr) = await VerifyRemoteBranch(repoUrl, headBranch, token, cancellation);
+        var (exists, remoteSha, branchErr) = await VerifyRemoteBranch(repoUrl, headBranch, token, cancellation, deployment);
         if (branchErr is not null)
             return (false, null, null, null, false, branchErr);
         if (!exists)
@@ -237,7 +239,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
                 $"Branch '{headBranch}' does not exist on GitHub yet. Push the branch before creating a pull request.");
 
         var (duplicate, existingUrl, existingNumber, findErr) =
-            await FindOpenPullRequest(repoUrl, headBranch, baseBranch, token, cancellation);
+            await FindOpenPullRequest(repoUrl, headBranch, baseBranch, token, cancellation, deployment);
         if (findErr is not null)
             return (false, null, null, null, false, findErr);
         if (duplicate)
@@ -256,7 +258,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
                 ["draft"] = draft
             }, FactoryJson.Options);
             request.Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (!response.IsSuccessStatusCode)
             {
@@ -279,14 +281,14 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<(bool Found, bool Merged, string? MergeCommitSha, string? MergedBy, string? MergedAt, string? PrUrl, string? Error)>
-        GetPullRequestStatus(string repoUrl, int prNumber, string token, CancellationToken cancellation)
+        GetPullRequestStatus(string repoUrl, int prNumber, string token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return (false, false, null, null, null, null, "Invalid GitHub repository URL.");
         try
         {
             using var request = NewRequest(HttpMethod.Get, $"https://api.github.com/repos/{owner}/{repo}/pulls/{prNumber}", token);
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 return (false, false, null, null, null, null, null);
@@ -312,14 +314,14 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<PullRequestConflictInfo> GetPullRequestConflictInfo(
-        string repoUrl, int prNumber, string token, CancellationToken cancellation)
+        string repoUrl, int prNumber, string token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return new(false, "invalid", false, false, null, null, null, null, null, null, "Invalid GitHub repository URL.");
         try
         {
             using var request = NewRequest(HttpMethod.Get, $"https://api.github.com/repos/{owner}/{repo}/pulls/{prNumber}", token);
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 return new(false, "not_found", false, false, null, null, null, null, null, null, null);
@@ -392,7 +394,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<(bool Merged, string? MergeSha, string Message)> MergePullRequest(
-        string repoUrl, int prNumber, string expectedHeadSha, string commitTitle, string token, CancellationToken cancellation)
+        string repoUrl, int prNumber, string expectedHeadSha, string commitTitle, string token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return (false, null, "Invalid GitHub repository URL.");
@@ -407,7 +409,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
                 merge_method = "squash"
             }, FactoryJson.Options);
             request.Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (!response.IsSuccessStatusCode)
             {
@@ -433,7 +435,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
         string? MergeBaseSha, GitCommitSummary[] Commits, GitChangedFileSummary[] Files, string? Error);
 
     public async Task<GitCompareResult> CompareCommits(
-        string repoUrl, string baseRef, string headRef, string? token, CancellationToken cancellation)
+        string repoUrl, string baseRef, string headRef, string? token, CancellationToken cancellation, bool deployment = false)
     {
         if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
             return new(false, null, 0, 0, null, [], [], "Invalid GitHub repository URL.");
@@ -442,7 +444,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
             var spec = $"{Uri.EscapeDataString(baseRef)}...{Uri.EscapeDataString(headRef)}";
             using var request = NewRequest(HttpMethod.Get,
                 $"https://api.github.com/repos/{owner}/{repo}/compare/{spec}", token);
-            using var response = await _http.SendAsync(request, cancellation);
+            using var response = await SendGitHubAsync(request, cancellation, deployment);
             var body = await response.Content.ReadAsStringAsync(cancellation);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 return new(false, "not_found", 0, 0, null, [], [], "Base or head ref not found on GitHub.");
@@ -549,7 +551,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
     }
 
     public async Task<(bool Found, string? Content, string? Error)> GetFileContentAsync(
-        string owner, string repo, string path, string gitRef, string? token, CancellationToken ct)
+        string owner, string repo, string path, string gitRef, string? token, CancellationToken ct, bool deployment = false)
     {
         try
         {
@@ -557,7 +559,7 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
             using var request = NewRequest(HttpMethod.Get,
                 $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/contents/{escapedPath}?ref={Uri.EscapeDataString(gitRef)}",
                 token);
-            using var response = await _http.SendAsync(request, ct);
+            using var response = await SendGitHubAsync(request, ct, deployment);
             var body = await response.Content.ReadAsStringAsync(ct);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 return (false, null, null);
@@ -896,6 +898,416 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh) : IDisposab
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return request;
     }
+
+    public async Task<(bool Exists, long? Id, string? CanonicalUrl, string? DefaultBranch, bool IsPrivate, string? HeadSha, string? Error)> GetRepositoryInfoAsync(
+        string owner, string repo, string? token, CancellationToken ct)
+    {
+        try
+        {
+            using var req = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}", token);
+            using var resp = await _http.SendAsync(req, ct);
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                return (false, null, null, null, false, null, $"GitHub repository '{owner}/{repo}' not found.");
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, null, null, null, false, null, ExtractMessage(body) ?? $"GitHub returned HTTP {(int)resp.StatusCode}.");
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            long? id = root.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out var v) ? v : null;
+            var htmlUrl = root.TryGetProperty("html_url", out var hEl) ? hEl.GetString() : $"https://github.com/{owner}/{repo}";
+            var defBranch = root.TryGetProperty("default_branch", out var dbEl) ? dbEl.GetString() : "main";
+            var isPrivate = root.TryGetProperty("private", out var prEl) && prEl.ValueKind == JsonValueKind.True;
+
+            string? headSha = null;
+            if (!string.IsNullOrWhiteSpace(defBranch))
+            {
+                var br = await VerifyRemoteBranch($"https://github.com/{owner}/{repo}", defBranch, token, ct);
+                headSha = br.HeadSha;
+            }
+            return (true, id, htmlUrl, defBranch, isPrivate, headSha, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException)
+        {
+            return (false, null, null, null, false, null, RedactMessage($"GitHub repository lookup failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool Success, long? Id, string? CanonicalUrl, string? DefaultBranch, string? HeadSha, bool AmbiguousNetworkFailure, string? Error)> CreateRepositoryAsync(
+        string owner, string repo, bool isPrivate, bool autoInitReadme, string? description, string token, CancellationToken ct)
+    {
+        try
+        {
+            string? authLogin = null;
+            using (var meReq = NewRequest(HttpMethod.Get, "https://api.github.com/user", token))
+            using (var meResp = await _http.SendAsync(meReq, ct))
+            {
+                if (meResp.IsSuccessStatusCode)
+                {
+                    using var meDoc = JsonDocument.Parse(await meResp.Content.ReadAsStringAsync(ct));
+                    authLogin = meDoc.RootElement.TryGetProperty("login", out var lEl) ? lEl.GetString() : null;
+                }
+            }
+
+            var endpoint = string.Equals(authLogin, owner, StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(authLogin)
+                ? "https://api.github.com/user/repos"
+                : $"https://api.github.com/orgs/{Uri.EscapeDataString(owner)}/repos";
+
+            using var req = NewRequest(HttpMethod.Post, endpoint, token);
+            req.Content = JsonBody(new
+            {
+                name = repo,
+                @private = isPrivate,
+                auto_init = autoInitReadme,
+                description = description ?? "Managed by Factory Central"
+            });
+
+            using var resp = await _http.SendAsync(req, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, null, null, null, null, false, ExtractMessage(body) ?? $"GitHub repo creation failed (HTTP {(int)resp.StatusCode}).");
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            long? id = root.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out var v) ? v : null;
+            var htmlUrl = root.TryGetProperty("html_url", out var hEl) ? hEl.GetString() : $"https://github.com/{owner}/{repo}";
+            var defBranch = root.TryGetProperty("default_branch", out var dbEl) ? dbEl.GetString() : "main";
+            string? headSha = null;
+            if (!string.IsNullOrWhiteSpace(defBranch))
+            {
+                var br = await VerifyRemoteBranch($"https://github.com/{owner}/{repo}", defBranch, token, ct);
+                headSha = br.HeadSha;
+            }
+            return (true, id, htmlUrl, defBranch, headSha, false, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        {
+            return (false, null, null, null, null, true, RedactMessage($"Ambiguous GitHub create response: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool Success, string? RefSha, string? Error)> CreateBranchRefAsync(
+        string owner, string repo, string branchName, string fromSha, string token, CancellationToken ct, bool deployment = false)
+    {
+        try
+        {
+            using var req = NewRequest(HttpMethod.Post,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/git/refs", token);
+            req.Content = JsonBody(new { @ref = $"refs/heads/{branchName}", sha = fromSha });
+            using var resp = await SendGitHubAsync(req, ct, deployment);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, null, ExtractMessage(body) ?? $"Failed creating branch '{branchName}' (HTTP {(int)resp.StatusCode}).");
+            return (true, fromSha, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        {
+            return (false, null, RedactMessage($"GitHub branch create failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool Success, string? CommitSha, string? BlobSha, string? Error)> PutFileContentAsync(
+        string owner, string repo, string path, byte[] rawBytes, string message, string branch, string? existingBlobSha, string token, CancellationToken ct)
+    {
+        try
+        {
+            var escapedPath = string.Join("/", path.Split('/').Select(Uri.EscapeDataString));
+            using var req = NewRequest(HttpMethod.Put,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/contents/{escapedPath}", token);
+            object bodyObj = existingBlobSha is not null
+                ? new { message, content = Convert.ToBase64String(rawBytes), branch, sha = existingBlobSha }
+                : new { message, content = Convert.ToBase64String(rawBytes), branch };
+            req.Content = JsonBody(bodyObj);
+            using var resp = await _http.SendAsync(req, ct);
+            var respBody = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, null, null, ExtractMessage(respBody) ?? $"GitHub file commit failed (HTTP {(int)resp.StatusCode}).");
+
+            using var doc = JsonDocument.Parse(respBody);
+            var commitSha = doc.RootElement.TryGetProperty("commit", out var cEl) && cEl.TryGetProperty("sha", out var cs) ? cs.GetString() : null;
+            var blobSha = doc.RootElement.TryGetProperty("content", out var ctEl) && ctEl.TryGetProperty("sha", out var bs) ? bs.GetString() : null;
+            return (true, commitSha, blobSha, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        {
+            return (false, null, null, RedactMessage($"GitHub file PUT failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool AllPassed, bool AnyPending, string Summary)> GetPullRequestChecksAsync(
+        string owner, string repo, string headSha, string? token, CancellationToken ct, bool deployment = false)
+    {
+        try
+        {
+            using var req = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/commits/{Uri.EscapeDataString(headSha)}/check-runs", token);
+            using var resp = await SendGitHubAsync(req, ct, deployment);
+            if (!resp.IsSuccessStatusCode)
+                return (false, true, $"Check runs query returned HTTP {(int)resp.StatusCode}.");
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("check_runs", out var runs) || runs.ValueKind != JsonValueKind.Array || runs.GetArrayLength() == 0)
+                return (true, false, "No check-runs reported.");
+
+            bool anyPending = false;
+            var failed = new List<string>();
+            int passed = 0;
+            foreach (var r in runs.EnumerateArray())
+            {
+                var name = r.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "check" : "check";
+                var status = r.TryGetProperty("status", out var sEl) ? sEl.GetString() ?? "" : "";
+                var conclusion = r.TryGetProperty("conclusion", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : null;
+                if (!string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase))
+                    anyPending = true;
+                else if (conclusion is "success" or "neutral" or "skipped")
+                    passed++;
+                else
+                    failed.Add($"{name}={conclusion ?? "failed"}");
+            }
+            if (failed.Count > 0)
+                return (false, false, "CI checks failed: " + string.Join(", ", failed));
+            if (anyPending)
+                return (false, true, "CI checks are still pending.");
+            return (true, false, $"{passed} check run(s) passed.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            return (false, true, RedactMessage($"Check runs lookup failed: {ex.Message}", token));
+        }
+    }
+
+    public sealed record CommitFileEntry(string Path, byte[] RawBytes);
+
+    public async Task<(bool Success, string? NewCommitSha, string? Error)> CommitFilesToBranchAsync(
+        string owner,
+        string repo,
+        string branch,
+        string expectedBaseCommitSha,
+        IReadOnlyList<CommitFileEntry> files,
+        string message,
+        string token,
+        CancellationToken ct, bool deployment = false)
+    {
+        if (files.Count == 0)
+            return (false, null, "No files supplied for commit.");
+
+        try
+        {
+            var eo = Uri.EscapeDataString(owner);
+            var er = Uri.EscapeDataString(repo);
+
+            // 1. Resolve base tree SHA from expected base commit
+            using var baseCommitReq = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{eo}/{er}/git/commits/{Uri.EscapeDataString(expectedBaseCommitSha)}", token);
+            using var baseCommitResp = await SendGitHubAsync(baseCommitReq, ct, deployment);
+            var baseCommitBody = await baseCommitResp.Content.ReadAsStringAsync(ct);
+            if (!baseCommitResp.IsSuccessStatusCode)
+                return (false, null, ExtractMessage(baseCommitBody) ?? $"Failed resolving base commit (HTTP {(int)baseCommitResp.StatusCode}).");
+
+            string? baseTreeSha;
+            using (var baseDoc = JsonDocument.Parse(baseCommitBody))
+            {
+                baseTreeSha = baseDoc.RootElement.TryGetProperty("tree", out var treeEl) &&
+                              treeEl.TryGetProperty("sha", out var ts) ? ts.GetString() : null;
+            }
+            if (string.IsNullOrWhiteSpace(baseTreeSha))
+                return (false, null, "Base commit does not expose a valid tree SHA.");
+
+            // 2. Create blobs for each file
+            var treeItems = new List<object>(files.Count);
+            foreach (var file in files)
+            {
+                using var blobReq = NewRequest(HttpMethod.Post,
+                    $"https://api.github.com/repos/{eo}/{er}/git/blobs", token);
+                blobReq.Content = JsonBody(new
+                {
+                    content = Convert.ToBase64String(file.RawBytes),
+                    encoding = "base64"
+                });
+                using var blobResp = await SendGitHubAsync(blobReq, ct, deployment);
+                var blobBody = await blobResp.Content.ReadAsStringAsync(ct);
+                if (!blobResp.IsSuccessStatusCode)
+                    return (false, null, ExtractMessage(blobBody) ?? $"Blob creation failed for '{file.Path}' (HTTP {(int)blobResp.StatusCode}).");
+
+                using var blobDoc = JsonDocument.Parse(blobBody);
+                var blobSha = blobDoc.RootElement.TryGetProperty("sha", out var bs) ? bs.GetString() : null;
+                if (string.IsNullOrWhiteSpace(blobSha))
+                    return (false, null, $"GitHub returned empty blob SHA for '{file.Path}'.");
+
+                treeItems.Add(new
+                {
+                    path = file.Path.Replace('\\', '/').TrimStart('/'),
+                    mode = "100644",
+                    type = "blob",
+                    sha = blobSha
+                });
+            }
+
+            // 3. Create new tree
+            using var treeReq = NewRequest(HttpMethod.Post,
+                $"https://api.github.com/repos/{eo}/{er}/git/trees", token);
+            treeReq.Content = JsonBody(new
+            {
+                base_tree = baseTreeSha,
+                tree = treeItems
+            });
+            using var treeResp = await SendGitHubAsync(treeReq, ct, deployment);
+            var treeBody = await treeResp.Content.ReadAsStringAsync(ct);
+            if (!treeResp.IsSuccessStatusCode)
+                return (false, null, ExtractMessage(treeBody) ?? $"Tree creation failed (HTTP {(int)treeResp.StatusCode}).");
+
+            string? newTreeSha;
+            using (var treeDoc = JsonDocument.Parse(treeBody))
+            {
+                newTreeSha = treeDoc.RootElement.TryGetProperty("sha", out var nts) ? nts.GetString() : null;
+            }
+            if (string.IsNullOrWhiteSpace(newTreeSha))
+                return (false, null, "GitHub returned empty tree SHA.");
+
+            // 4. Create commit
+            using var commitReq = NewRequest(HttpMethod.Post,
+                $"https://api.github.com/repos/{eo}/{er}/git/commits", token);
+            commitReq.Content = JsonBody(new
+            {
+                message,
+                tree = newTreeSha,
+                parents = new[] { expectedBaseCommitSha }
+            });
+            using var commitResp = await SendGitHubAsync(commitReq, ct, deployment);
+            var commitBody = await commitResp.Content.ReadAsStringAsync(ct);
+            if (!commitResp.IsSuccessStatusCode)
+                return (false, null, ExtractMessage(commitBody) ?? $"Commit creation failed (HTTP {(int)commitResp.StatusCode}).");
+
+            string? newCommitSha;
+            using (var commitDoc = JsonDocument.Parse(commitBody))
+            {
+                newCommitSha = commitDoc.RootElement.TryGetProperty("sha", out var ncs) ? ncs.GetString() : null;
+            }
+            if (string.IsNullOrWhiteSpace(newCommitSha))
+                return (false, null, "GitHub returned empty commit SHA.");
+
+            // 5. Fast-forward branch ref (force = false prevents silent overwrites!)
+            var escapedBranch = string.Join("/", branch.Split('/').Select(Uri.EscapeDataString));
+            using var refReq = NewRequest(HttpMethod.Patch,
+                $"https://api.github.com/repos/{eo}/{er}/git/refs/heads/{escapedBranch}", token);
+            refReq.Content = JsonBody(new { sha = newCommitSha, force = false });
+            using var refResp = await SendGitHubAsync(refReq, ct, deployment);
+            var refBody = await refResp.Content.ReadAsStringAsync(ct);
+            if (!refResp.IsSuccessStatusCode)
+                return (false, null, ExtractMessage(refBody) ?? $"Failed advancing branch '{branch}' (HTTP {(int)refResp.StatusCode}).");
+
+            return (true, newCommitSha, null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException)
+        {
+            return (false, null, RedactMessage($"Multi-file GitHub commit failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<GitCompareResult> GetCommitDiffAsync(
+        string repoUrl, string commitSha, string? token, CancellationToken ct)
+    {
+        if (!TryParseOwnerRepo(repoUrl, out var owner, out var repo))
+            return new(false, null, 0, 0, null, [], [], "Invalid GitHub repository URL.");
+        try
+        {
+            using var request = NewRequest(HttpMethod.Get,
+                $"https://api.github.com/repos/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repo)}/commits/{Uri.EscapeDataString(commitSha)}",
+                token);
+            using var response = await _http.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return new(false, "not_found", 0, 0, null, [], [], $"Commit {commitSha} not found on GitHub.");
+            if (!response.IsSuccessStatusCode)
+                return new(false, "error", 0, 0, null, [], [],
+                    RedactMessage(ExtractMessage(body) ?? $"GitHub returned HTTP {(int)response.StatusCode}.", token));
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var sha = root.TryGetProperty("sha", out var sEl) ? sEl.GetString() ?? commitSha : commitSha;
+            var commitObj = root.TryGetProperty("commit", out var co) ? co : default;
+            var msg = commitObj.ValueKind == JsonValueKind.Object && commitObj.TryGetProperty("message", out var m)
+                ? m.GetString() ?? "" : "";
+            string? author = null, date = null;
+            if (commitObj.ValueKind == JsonValueKind.Object && commitObj.TryGetProperty("author", out var au) &&
+                au.ValueKind == JsonValueKind.Object)
+            {
+                author = au.TryGetProperty("name", out var an) ? an.GetString() : null;
+                date = au.TryGetProperty("date", out var ad) ? ad.GetString() : null;
+            }
+
+            var files = new List<GitChangedFileSummary>();
+            if (root.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var f in filesEl.EnumerateArray())
+                {
+                    var filename = f.TryGetProperty("filename", out var fn) ? fn.GetString() ?? "" : "";
+                    var fStatus = f.TryGetProperty("status", out var fst) ? fst.GetString() ?? "modified" : "modified";
+                    var adds = f.TryGetProperty("additions", out var ad) && ad.TryGetInt32(out var ai) ? ai : 0;
+                    var dels = f.TryGetProperty("deletions", out var de) && de.TryGetInt32(out var di) ? di : 0;
+                    var patch = f.TryGetProperty("patch", out var p) ? p.GetString() : null;
+                    if (patch is { Length: > 4000 })
+                        patch = patch[..4000] + "\n... [patch truncated]";
+                    if (!string.IsNullOrEmpty(filename))
+                        files.Add(new(filename, fStatus, adds, dels, patch));
+                }
+            }
+
+            return new(true, "commit", 1, 0, sha, [new GitCommitSummary(sha, msg, author, date)], files.ToArray(), null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            return new(false, "error", 0, 0, null, [], [], RedactMessage($"Commit diff lookup failed: {ex.Message}", token));
+        }
+    }
+
+    public async Task<(bool Enabled, string Status, string? BuiltCommitSha, string? UpdatedAt, string Detail)> GetPagesDeploymentStatusAsync(
+        string owner, string repo, string? expectedCommitSha, string? token, CancellationToken ct)
+    {
+        try
+        {
+            var eo = Uri.EscapeDataString(owner);
+            var er = Uri.EscapeDataString(repo);
+            using var pagesReq = NewRequest(HttpMethod.Get, $"https://api.github.com/repos/{eo}/{er}/pages", token);
+            using var pagesResp = await _http.SendAsync(pagesReq, ct);
+            if (pagesResp.StatusCode == HttpStatusCode.NotFound)
+                return (false, "not_enabled", null, null, "GitHub Pages is not enabled for this repository.");
+            if (!pagesResp.IsSuccessStatusCode)
+                return (false, "unknown", null, null, $"Pages status query returned HTTP {(int)pagesResp.StatusCode}.");
+
+            using var buildReq = NewRequest(HttpMethod.Get, $"https://api.github.com/repos/{eo}/{er}/pages/builds/latest", token);
+            using var buildResp = await _http.SendAsync(buildReq, ct);
+            if (!buildResp.IsSuccessStatusCode)
+                return (true, "repo_published_pending_pages", null, null, $"Pages builds lookup returned HTTP {(int)buildResp.StatusCode}.");
+
+            using var doc = JsonDocument.Parse(await buildResp.Content.ReadAsStringAsync(ct));
+            var root = doc.RootElement;
+            var status = root.TryGetProperty("status", out var st) ? st.GetString() ?? "unknown" : "unknown";
+            var commit = root.TryGetProperty("commit", out var c) ? c.GetString() : null;
+            var updatedAt = root.TryGetProperty("updated_at", out var u) ? u.GetString() : null;
+
+            if (string.Equals(status, "built", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(expectedCommitSha))
+            {
+                if (!string.IsNullOrWhiteSpace(commit) && string.Equals(commit, expectedCommitSha, StringComparison.OrdinalIgnoreCase))
+                    return (true, "verified", commit, updatedAt, $"GitHub Pages built commit {commit[..Math.Min(8, commit.Length)]}.");
+                var shortExpected = expectedCommitSha[..Math.Min(8, expectedCommitSha.Length)];
+                var shortBuilt = commit is not null ? commit[..Math.Min(8, commit.Length)] : "unknown";
+                return (true, "repo_published_pending_pages", commit, updatedAt,
+                    $"Repository updated ({shortExpected}), Pages latest build is at {shortBuilt}.");
+            }
+
+            return (true, status, commit, updatedAt, $"GitHub Pages latest build status: {status}.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            return (false, "unknown", null, null, RedactMessage($"Pages lookup failed: {ex.Message}", token));
+        }
+    }
+
+    private static StringContent JsonBody(object payload) =>
+        new(JsonSerializer.Serialize(payload, FactoryJson.Options), Encoding.UTF8, "application/json");
 
     private string RedactMessage(string message, string? token)
     {

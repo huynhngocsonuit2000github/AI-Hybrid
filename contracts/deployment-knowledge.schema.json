@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/huynhngocsonuit2000github/application-factory-knowledge/blob/main/contracts/deployment-knowledge.schema.json",
+  "title": "Factory Central deployment outcome",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "projectId", "mode", "architecture", "infrastructure", "status", "version", "deployedCommitSha", "timestamp", "applicationUrl", "features"],
+  "properties": {
+    "schemaVersion": { "const": "1.0" },
+    "projectId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,59}$" },
+    "mode": { "enum": ["github-pages", "docker-compose"] },
+    "architecture": { "type": "string" },
+    "infrastructure": { "type": "string" },
+    "status": { "enum": ["Feature Deployed", "Deployment Failed"] },
+    "version": { "type": ["string", "null"], "pattern": "^[a-f0-9]{32}$" },
+    "deployedCommitSha": { "type": ["string", "null"], "pattern": "^[a-fA-F0-9]{40}$" },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "applicationUrl": { "type": ["string", "null"], "format": "uri" },
+    "features": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issueKey", "implementationCommit", "state", "deployed"],
+        "properties": {
+          "issueKey": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,14}-[0-9]+$" },
+          "implementationCommit": { "type": "string", "pattern": "^[a-fA-F0-9]{40}$" },
+          "state": { "enum": ["Feature Implemented", "Feature Available"] },
+          "deployed": { "type": "boolean" }
+        },
+        "if": { "properties": { "state": { "const": "Feature Available" } } },
+        "then": { "properties": { "deployed": { "const": true } } },
+        "else": { "properties": { "deployed": { "const": false } } }
+      }
+    }
+  },
+  "if": { "properties": { "status": { "const": "Feature Deployed" } } },
+  "then": {
+    "properties": {
+      "version": { "type": "string" },
+      "deployedCommitSha": { "type": "string" }
+    }
+  },
+  "else": {
+    "properties": {
+      "version": { "type": "null" },
+      "deployedCommitSha": { "type": "null" },
+      "applicationUrl": { "type": "null" },
+      "features": { "items": { "properties": { "deployed": { "const": false } } } }
+    }
+  }
+}

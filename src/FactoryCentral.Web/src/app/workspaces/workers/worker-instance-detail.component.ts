@@ -37,6 +37,9 @@ type DetailTab = 'overview' | 'terminal' | 'logs' | 'accounts' | 'environment' |
                   <fc-status-badge status="Draining" label="Pool: Draining"></fc-status-badge>
                 } @else if (pe.worker.isPaused) {
                   <fc-status-badge status="Paused" label="Pool: Paused"></fc-status-badge>
+                  @if (pe.worker.pausedReason) {
+                    <span class="text-[11px] text-amber-600 dark:text-amber-400">{{ pe.worker.pausedReason }}</span>
+                  }
                 } @else if (!pe.worker.schedulingEnabled) {
                   <fc-status-badge status="Stopped" label="Pool: Disabled"></fc-status-badge>
                 } @else if (w.runtimeState !== 'Running' || w.authState !== 'Authenticated') {

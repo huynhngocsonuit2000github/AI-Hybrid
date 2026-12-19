@@ -15,6 +15,7 @@ public sealed partial class ControlCenterStore
 {
     private readonly IDbContextFactory<FactoryCentralDbContext> _dbFactory;
     private readonly Lock _writeLock = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _activeReconciliations = new(StringComparer.OrdinalIgnoreCase);
 
     public ControlCenterStore(IDbContextFactory<FactoryCentralDbContext> dbFactory)
     {
@@ -23,6 +24,33 @@ public sealed partial class ControlCenterStore
 
     public event Action<string>? LifecycleChanged;
     public event Action? QueueChanged;
+    public event Action? PoolChanged;
+
+    public void NotifyPoolChanged() => PoolChanged?.Invoke();
+
+    public IDisposable BeginProjectReconciliation(string projectId)
+    {
+        var key = projectId.Trim().ToLowerInvariant();
+        _activeReconciliations.AddOrUpdate(key, 1, (_, c) => c + 1);
+        QueueChanged?.Invoke();
+        return new ReconciliationLease(this, key);
+    }
+
+    public bool IsProjectReconciling(string? projectId) =>
+        !string.IsNullOrWhiteSpace(projectId) &&
+        _activeReconciliations.TryGetValue(projectId.Trim().ToLowerInvariant(), out var count) &&
+        count > 0;
+
+    private sealed class ReconciliationLease(ControlCenterStore owner, string key) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            owner._activeReconciliations.AddOrUpdate(key, 0, (_, c) => Math.Max(0, c - 1));
+            owner.QueueChanged?.Invoke();
+        }
+    }
 
     internal static string Timestamp(DateTimeOffset value) =>
         value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
@@ -34,29 +62,270 @@ public sealed partial class ControlCenterStore
     }
 
     // =========================================================================
-    // Dispatch Control
+    // Dispatch & Automation Policy Control
     // =========================================================================
 
-    public bool GetDispatchPaused()
+    public const string DispatchPausedSettingKey = "DispatchPaused";
+    public const string AutoSyncApprovedRequirementsSettingKey = "AutoSyncApprovedRequirements";
+    public const string AutoMarkReadyForAiSettingKey = "AutoMarkReadyForAi";
+    public const string AutoApproveDeploymentsSettingKey = "AutoApproveDeployments";
+    public const string ExecutionConcurrencyModeSettingKey = "ExecutionConcurrencyMode";
+    public const string MaxConcurrentExecutionsSettingKey = "MaxConcurrentExecutions";
+
+    public sealed record ConcurrencyPolicyState(
+        string Mode,
+        int? ConfiguredLimit,
+        bool IsAuto);
+
+    public ConcurrencyPolicyState GetConcurrencyPolicy(Microsoft.Extensions.Configuration.IConfiguration? config = null)
     {
         using var db = _dbFactory.CreateDbContext();
-        var s = db.Settings.AsNoTracking().FirstOrDefault(x => x.Key == "DispatchPaused");
-        return s != null && string.Equals(s.Value, "true", StringComparison.OrdinalIgnoreCase);
+        var keys = new[] { ExecutionConcurrencyModeSettingKey, MaxConcurrentExecutionsSettingKey };
+        var map = db.Settings.AsNoTracking()
+            .Where(s => keys.Contains(s.Key))
+            .ToDictionary(s => s.Key, s => s.Value, StringComparer.Ordinal);
+
+        int? dbLimit = map.TryGetValue(MaxConcurrentExecutionsSettingKey, out var rawLimit) && int.TryParse(rawLimit, out var parsedDbLimit)
+            ? Math.Clamp(parsedDbLimit, 1, 64)
+            : null;
+
+        int? configLimit = ReadConfiguredConcurrencyLimit(config);
+        var configMode = config?["Factory:ConcurrencyMode"] ?? config?["Runner:ConcurrencyMode"];
+
+        if (map.TryGetValue(ExecutionConcurrencyModeSettingKey, out var dbMode) && !string.IsNullOrWhiteSpace(dbMode))
+        {
+            var isAuto = string.Equals(dbMode.Trim(), "Auto", StringComparison.OrdinalIgnoreCase);
+            return isAuto
+                ? new ConcurrencyPolicyState("Auto", dbLimit ?? configLimit, true)
+                : new ConcurrencyPolicyState("Manual", Math.Clamp(dbLimit ?? configLimit ?? 4, 1, 64), false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(configMode))
+        {
+            if (string.Equals(configMode.Trim(), "Auto", StringComparison.OrdinalIgnoreCase))
+                return new ConcurrencyPolicyState("Auto", configLimit, true);
+            if (string.Equals(configMode.Trim(), "Manual", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(configMode.Trim(), "Fixed", StringComparison.OrdinalIgnoreCase))
+                return new ConcurrencyPolicyState("Manual", Math.Clamp(configLimit ?? 4, 1, 64), false);
+        }
+
+        if (configLimit.HasValue)
+            return new ConcurrencyPolicyState("Manual", Math.Clamp(configLimit.Value, 1, 64), false);
+
+        return new ConcurrencyPolicyState("Auto", null, true);
     }
 
-    public void SetDispatchPaused(bool paused)
+    private static int? ReadConfiguredConcurrencyLimit(Microsoft.Extensions.Configuration.IConfiguration? config)
+    {
+        if (config is null) return null;
+        foreach (var key in new[]
+                 {
+                     "Factory:MaxConcurrentExecutions",
+                     "Runner:MaxConcurrentExecutions",
+                     "Factory:MaxConcurrency",
+                     "Runner:MaxConcurrency"
+                 })
+        {
+            var raw = config[key];
+            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw, out var val) && val > 0)
+                return Math.Clamp(val, 1, 64);
+        }
+        return null;
+    }
+
+    public ConcurrencyPolicyState SetConcurrencyPolicy(string? mode, int? maxConcurrentExecutions)
+    {
+        var normalizedMode = string.IsNullOrWhiteSpace(mode)
+            ? (maxConcurrentExecutions.HasValue ? "Manual" : "Auto")
+            : (string.Equals(mode.Trim(), "Auto", StringComparison.OrdinalIgnoreCase) ? "Auto" : "Manual");
+
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            UpsertSettingInDb(db, ExecutionConcurrencyModeSettingKey, normalizedMode, now);
+            if (maxConcurrentExecutions.HasValue)
+            {
+                var clamped = Math.Clamp(maxConcurrentExecutions.Value, 1, 64);
+                UpsertSettingInDb(db, MaxConcurrentExecutionsSettingKey, clamped.ToString(CultureInfo.InvariantCulture), now);
+            }
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+
+        PoolChanged?.Invoke();
+        return GetConcurrencyPolicy();
+    }
+
+    private static void UpsertSettingInDb(FactoryCentralDbContext db, string key, string value, long nowMs)
+    {
+        var s = db.Settings.FirstOrDefault(x => x.Key == key);
+        if (s is null)
+            db.Settings.Add(new AppSetting { Key = key, Value = value, UpdatedAtUtc = nowMs });
+        else
+        {
+            s.Value = value;
+            s.UpdatedAtUtc = nowMs;
+        }
+    }
+
+    public sealed record AutomationPolicyState(
+        bool AutoSyncApprovedRequirements,
+        bool AutoMarkReadyForAi,
+        bool DispatchPaused,
+        string AutomationMode,
+        string AutomationModeDetail,
+        bool AutoApproveDeployments = false);
+
+    public bool GetDispatchPaused() => GetBoolSetting(DispatchPausedSettingKey, defaultValue: false);
+
+    public void SetDispatchPaused(bool paused) => SetBoolSetting(DispatchPausedSettingKey, paused);
+
+    public bool GetAutoSyncApprovedRequirements() => GetBoolSetting(AutoSyncApprovedRequirementsSettingKey, defaultValue: false);
+
+    public void SetAutoSyncApprovedRequirements(bool enabled) => SetBoolSetting(AutoSyncApprovedRequirementsSettingKey, enabled);
+
+    public bool GetAutoMarkReadyForAi() => GetBoolSetting(AutoMarkReadyForAiSettingKey, defaultValue: false);
+
+    public void SetAutoMarkReadyForAi(bool enabled) => SetBoolSetting(AutoMarkReadyForAiSettingKey, enabled);
+
+    public bool GetAutoApproveDeployments() => GetBoolSetting(AutoApproveDeploymentsSettingKey, defaultValue: false);
+
+    public void SetAutoApproveDeployments(bool enabled) => SetBoolSetting(AutoApproveDeploymentsSettingKey, enabled);
+
+    public AutomationPolicyState GetAutomationPolicyState()
+    {
+        using var db = _dbFactory.CreateDbContext();
+        var keys = new[] { DispatchPausedSettingKey, AutoSyncApprovedRequirementsSettingKey, AutoMarkReadyForAiSettingKey, AutoApproveDeploymentsSettingKey };
+        var map = db.Settings.AsNoTracking()
+            .Where(s => keys.Contains(s.Key))
+            .ToDictionary(s => s.Key, s => s.Value, StringComparer.Ordinal);
+
+        static bool ReadBool(Dictionary<string, string> m, string key) =>
+            m.TryGetValue(key, out var val) && string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
+
+        var dispatchPaused = ReadBool(map, DispatchPausedSettingKey);
+        var autoSync = ReadBool(map, AutoSyncApprovedRequirementsSettingKey);
+        var autoReady = ReadBool(map, AutoMarkReadyForAiSettingKey);
+        var autoApproveDeployments = ReadBool(map, AutoApproveDeploymentsSettingKey);
+        var (mode, detail) = DescribeAutomationMode(autoSync, autoReady, dispatchPaused);
+        return new AutomationPolicyState(autoSync, autoReady, dispatchPaused, mode, detail, autoApproveDeployments);
+    }
+
+    public static (string Mode, string Detail) DescribeAutomationMode(bool autoSync, bool autoReady, bool dispatchPaused) =>
+        (autoSync, autoReady, dispatchPaused) switch
+        {
+            (false, false, _) => ("Manual Workflow", "Manual Dry Run, Sync, and Ready for AI labeling."),
+            (true, false, _) => ("Auto Sync + Manual Ready for AI", "Automatically creates Jira tickets from approved GitHub requirements; waits for manual Ready for AI."),
+            (false, true, _) => ("Manual Sync + Auto Ready for AI", "Manual Dry Run and Sync; automatically labels newly synced eligible tickets Ready for AI."),
+            (true, true, false) => ("Fully Automated", "Automatically discovers, validates, creates Jira tickets, labels Ready for AI, and dispatches to workers."),
+            (true, true, true) => ("Auto Intake (Dispatch Paused)", "Automatically creates Jira tickets and labels Ready for AI; queued jobs wait until Execution Queue Dispatch is resumed.")
+        };
+
+    private bool GetBoolSetting(string key, bool defaultValue)
+    {
+        using var db = _dbFactory.CreateDbContext();
+        var s = db.Settings.AsNoTracking().FirstOrDefault(x => x.Key == key);
+        if (s is null) return defaultValue;
+        return string.Equals(s.Value, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void SetBoolSetting(string key, bool value)
     {
         _writeLock.Enter();
         try
         {
             using var db = _dbFactory.CreateDbContext();
-            var s = db.Settings.FirstOrDefault(x => x.Key == "DispatchPaused");
+            var s = db.Settings.FirstOrDefault(x => x.Key == key);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var serialized = value ? "true" : "false";
             if (s is null)
-                db.Settings.Add(new AppSetting { Key = "DispatchPaused", Value = paused ? "true" : "false", UpdatedAtUtc = now });
+                db.Settings.Add(new AppSetting { Key = key, Value = serialized, UpdatedAtUtc = now });
             else
             {
-                s.Value = paused ? "true" : "false";
+                s.Value = serialized;
+                s.UpdatedAtUtc = now;
+            }
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+    }
+
+    public int ResumeExpiredCooldownWorkers()
+    {
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var now = DateTimeOffset.UtcNow;
+            var nowMs = now.ToUnixTimeMilliseconds();
+            var paused = db.WorkerPool.Where(w => w.IsPaused && w.PausedReason != null && w.PausedReason.StartsWith("[CooldownUntil=")).ToList();
+            var resumed = 0;
+            var updatedCooldowns = false;
+            foreach (var w in paused)
+            {
+                var endIdx = w.PausedReason!.IndexOf(']');
+                if (endIdx <= 15) continue;
+                if (DateTimeOffset.TryParse(w.PausedReason[15..endIdx], out var until) && until <= now)
+                {
+                    WorkerAiObservation? obs = null;
+                    if (!string.IsNullOrWhiteSpace(w.AiObservationJson))
+                    {
+                        try { obs = JsonSerializer.Deserialize<WorkerAiObservation>(w.AiObservationJson, FactoryJson.Options); }
+                        catch { }
+                    }
+                    var obsQuota = Execution.SmartScheduler.AssessObservationQuota(obs, nowMs);
+                    if (obsQuota.IsExhausted && obsQuota.ExhaustedResetsAt is { } resetAt && resetAt > now)
+                    {
+                        w.PausedReason = $"[CooldownUntil={resetAt:O}] Quota ({obs?.Provider ?? "ai"}): {obsQuota.Reason}";
+                        w.UpdatedAtUtc = nowMs;
+                        updatedCooldowns = true;
+                        continue;
+                    }
+
+                    w.IsPaused = false;
+                    w.PausedReason = null;
+                    w.PausedAt = null;
+                    w.UpdatedAtUtc = nowMs;
+                    resumed++;
+                }
+            }
+            if (resumed > 0 || updatedCooldowns)
+            {
+                db.SaveChanges();
+                PoolChanged?.Invoke();
+            }
+            return resumed;
+        }
+        finally { _writeLock.Exit(); }
+    }
+
+    public const int DefaultTaskTimeoutSeconds = 1800;
+
+    public int GetDefaultTaskTimeoutSeconds()
+    {
+        using var db = _dbFactory.CreateDbContext();
+        var s = db.Settings.AsNoTracking().FirstOrDefault(x => x.Key == "DefaultTaskTimeoutSeconds");
+        return s is not null && int.TryParse(s.Value, out var parsed)
+            ? Math.Clamp(parsed, 60, 7200)
+            : DefaultTaskTimeoutSeconds;
+    }
+
+    public void SetDefaultTaskTimeoutSeconds(int seconds)
+    {
+        var clamped = Math.Clamp(seconds, 60, 7200);
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var s = db.Settings.FirstOrDefault(x => x.Key == "DefaultTaskTimeoutSeconds");
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (s is null)
+                db.Settings.Add(new AppSetting { Key = "DefaultTaskTimeoutSeconds", Value = clamped.ToString(), UpdatedAtUtc = now });
+            else
+            {
+                s.Value = clamped.ToString();
                 s.UpdatedAtUtc = now;
             }
             db.SaveChanges();
@@ -158,7 +427,9 @@ public sealed partial class ControlCenterStore
                 {
                     Timestamp = Timestamp(DateTimeOffset.UtcNow),
                     Level = success ? "Info" : "Warning",
-                    CorrelationId = correlationId,
+                    CorrelationId = string.IsNullOrWhiteSpace(correlationId)
+                    ? Guid.NewGuid().ToString("N")
+                    : $"{correlationId}:{Guid.NewGuid():N}",
                     Outcome = "credential_test",
                     Message = auditMessage,
                     Success = success
@@ -230,7 +501,7 @@ public sealed partial class ControlCenterStore
                     PreferredModel = config.PreferredModel,
                     BuildCommand = config.BuildCommand,
                     TestCommand = config.TestCommand,
-                    MaxConcurrency = Math.Clamp(config.MaxConcurrency, 1, 16),
+                    MaxConcurrency = Math.Clamp(config.MaxConcurrency, 0, 32),
                     IsExecutionEnabled = config.IsExecutionEnabled,
                     ProtectedLegacyToken = clearToken ? null : protectedToken,
                     CreatedAtUtc = now,
@@ -258,7 +529,7 @@ public sealed partial class ControlCenterStore
                 entity.PreferredModel = config.PreferredModel;
                 entity.BuildCommand = config.BuildCommand;
                 entity.TestCommand = config.TestCommand;
-                entity.MaxConcurrency = Math.Clamp(config.MaxConcurrency, 1, 16);
+                entity.MaxConcurrency = Math.Clamp(config.MaxConcurrency, 0, 32);
                 entity.IsExecutionEnabled = config.IsExecutionEnabled;
                 if (clearToken) entity.ProtectedLegacyToken = null;
                 else if (!string.IsNullOrEmpty(protectedToken)) entity.ProtectedLegacyToken = protectedToken;
@@ -349,7 +620,9 @@ public sealed partial class ControlCenterStore
                 {
                     Timestamp = Timestamp(DateTimeOffset.UtcNow),
                     Level = success ? "Info" : "Warning",
-                    CorrelationId = correlationId,
+                    CorrelationId = string.IsNullOrWhiteSpace(correlationId)
+                    ? Guid.NewGuid().ToString("N")
+                    : $"{correlationId}:{Guid.NewGuid():N}",
                     Outcome = "repository_verify",
                     Message = auditMessage,
                     Success = success
@@ -474,6 +747,7 @@ public sealed partial class ControlCenterStore
                 existing.UpdatedAtUtc = now;
             }
             db.SaveChanges();
+            PoolChanged?.Invoke();
             return ToStoredWorker(existing).Public;
         }
         finally { _writeLock.Exit(); }
@@ -543,6 +817,7 @@ public sealed partial class ControlCenterStore
             }
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             db.SaveChanges();
+            PoolChanged?.Invoke();
             return true;
         }
         finally { _writeLock.Exit(); }
@@ -570,6 +845,7 @@ public sealed partial class ControlCenterStore
             entry.PausedAt = Timestamp(DateTimeOffset.UtcNow);
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             db.SaveChanges();
+            PoolChanged?.Invoke();
         }
         finally { _writeLock.Exit(); }
     }
@@ -588,6 +864,7 @@ public sealed partial class ControlCenterStore
             entry.IsDraining = false;
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             db.SaveChanges();
+            PoolChanged?.Invoke();
             return true;
         }
         finally { _writeLock.Exit(); }
@@ -609,6 +886,7 @@ public sealed partial class ControlCenterStore
             db.ProjectWorkerAssignments.RemoveRange(assigns);
             db.WorkerPool.Remove(entry);
             db.SaveChanges();
+            PoolChanged?.Invoke();
             return true;
         }
         finally { _writeLock.Exit(); }
@@ -642,11 +920,15 @@ public sealed partial class ControlCenterStore
             if (entry is null) return;
             entry.AiSelectionJson = JsonSerializer.Serialize(configuration, FactoryJson.Options);
             if (observation is not null)
+            {
                 entry.AiObservationJson = JsonSerializer.Serialize(observation, FactoryJson.Options);
+                SyncWorkerAuthFromObservation(db, workerId, observation);
+            }
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             db.SaveChanges();
         }
         finally { _writeLock.Exit(); }
+        PoolChanged?.Invoke();
     }
 
     public void SaveWorkerAiObservation(Guid workerId, WorkerAiObservation observation)
@@ -660,10 +942,30 @@ public sealed partial class ControlCenterStore
             entry.AiObservationJson = JsonSerializer.Serialize(observation, FactoryJson.Options);
             if (string.IsNullOrWhiteSpace(entry.AiSelectionJson))
                 entry.AiSelectionJson = JsonSerializer.Serialize(new WorkerAiConfiguration(new WorkerAiSelection(observation.Provider)), FactoryJson.Options);
+            SyncWorkerAuthFromObservation(db, workerId, observation);
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             db.SaveChanges();
         }
         finally { _writeLock.Exit(); }
+        PoolChanged?.Invoke();
+    }
+
+    private static void SyncWorkerAuthFromObservation(FactoryCentralDbContext db, Guid workerId, WorkerAiObservation observation)
+    {
+        var targetState = observation.Authentication switch
+        {
+            "Authenticated" => AuthState.Authenticated,
+            "LoginRequired" => AuthState.LoginRequired,
+            "Expired" => AuthState.Expired,
+            _ => (AuthState?)null
+        };
+        if (targetState is null) return;
+        var worker = db.Workers.FirstOrDefault(w => w.Id == workerId && !w.IsDeleted);
+        if (worker is null) return;
+        if (worker.AuthState != targetState.Value)
+            worker.AuthState = targetState.Value;
+        if (!string.IsNullOrWhiteSpace(observation.Account) && worker.SafeAccountLabel != observation.Account)
+            worker.SafeAccountLabel = observation.Account;
     }
 
     public string? LastWorkerAiError(Guid workerId)
@@ -771,7 +1073,9 @@ public sealed partial class ControlCenterStore
             {
                 Timestamp = now,
                 Level = "Info",
-                CorrelationId = correlationId,
+                CorrelationId = string.IsNullOrWhiteSpace(correlationId)
+                    ? Guid.NewGuid().ToString("N")
+                    : $"{correlationId}:{Guid.NewGuid():N}",
                 IssueKey = issue.IssueKey,
                 Outcome = outcome,
                 Message = message,
@@ -877,7 +1181,9 @@ public sealed partial class ControlCenterStore
             {
                 Timestamp = Timestamp(DateTimeOffset.UtcNow),
                 Level = success ? "Info" : "Warning",
-                CorrelationId = correlationId,
+                CorrelationId = string.IsNullOrWhiteSpace(correlationId)
+                    ? Guid.NewGuid().ToString("N")
+                    : $"{correlationId}:{Guid.NewGuid():N}",
                 IssueKey = issueKey,
                 Outcome = outcome,
                 Message = message,
@@ -895,11 +1201,13 @@ public sealed partial class ControlCenterStore
         {
             using var db = _dbFactory.CreateDbContext();
             var now = Timestamp(DateTimeOffset.UtcNow);
+            var poolStatusChanged = false;
             if (worker is not null)
             {
                 var poolEntry = db.WorkerPool.FirstOrDefault(p => p.WorkerId == evt.WorkerId);
                 if (poolEntry is not null)
                 {
+                    poolStatusChanged = !string.Equals(poolEntry.SshStatus, evt.Result.SshStatus, StringComparison.OrdinalIgnoreCase);
                     poolEntry.SshStatus = evt.Result.SshStatus;
                     poolEntry.LastCheckedAt = now;
                     poolEntry.Detail = evt.Result.Message;
@@ -913,7 +1221,9 @@ public sealed partial class ControlCenterStore
             {
                 Timestamp = now,
                 Level = evt.Result.Success ? "Info" : "Warning",
-                CorrelationId = correlationId,
+                CorrelationId = string.IsNullOrWhiteSpace(correlationId)
+                    ? Guid.NewGuid().ToString("N")
+                    : $"{correlationId}:{Guid.NewGuid():N}",
                 IssueKey = issueKey,
                 Outcome = outcome,
                 Message = $"{evt.WorkerName}: {evt.Result.Message}",
@@ -921,6 +1231,8 @@ public sealed partial class ControlCenterStore
                 WorkerEventJson = JsonSerializer.Serialize(evt, FactoryJson.Options)
             });
             db.SaveChanges();
+            if (poolStatusChanged)
+                PoolChanged?.Invoke();
         }
         finally { _writeLock.Exit(); }
     }

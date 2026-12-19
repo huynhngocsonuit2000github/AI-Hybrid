@@ -6,6 +6,7 @@ public class ProjectConfig
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = string.Empty;
+    public string? KnowledgeProjectId { get; set; }
     public string GitHubUrl { get; set; } = string.Empty;
     public string DefaultBranch { get; set; } = "main";
     public string JiraProjectKey { get; set; } = string.Empty;
@@ -16,7 +17,7 @@ public class ProjectConfig
     public string? PreferredModel { get; set; }
     public string? BuildCommand { get; set; }
     public string? TestCommand { get; set; }
-    public int MaxConcurrency { get; set; } = 2;
+    public int MaxConcurrency { get; set; } = 0; // 0 = Auto (use all eligible worker capacity)
     public bool IsExecutionEnabled { get; set; } = true;
     public string? ProtectedLegacyToken { get; set; }
     public string? PermissionStatus { get; set; }

@@ -3,10 +3,10 @@ export interface SidebarItem {
   route: string;
 }
 
-export type WorkspaceIcon = 'dashboard' | 'workers' | 'control-center' | 'requirements' | 'settings';
+export type WorkspaceIcon = 'dashboard' | 'workers' | 'control-center' | 'requirements' | 'deployments' | 'settings';
 
 export interface WorkspaceDefinition {
-  id: 'dashboard' | 'workers' | 'control-center' | 'requirements' | 'settings';
+  id: WorkspaceIcon;
   label: string;
   icon: WorkspaceIcon;
   defaultRoute: string;
@@ -54,6 +54,13 @@ export const WORKSPACES: WorkspaceDefinition[] = [
       { label: 'Requirements', route: '/requirements' },
       { label: 'Processing History', route: '/requirements/history' }
     ]
+  },
+  {
+    id: 'deployments',
+    label: 'Deployments',
+    icon: 'deployments',
+    defaultRoute: '/deployments',
+    items: [{ label: 'Applications', route: '/deployments' }]
   },
   {
     id: 'settings',

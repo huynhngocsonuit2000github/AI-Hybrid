@@ -51,7 +51,12 @@ public sealed record ParsedApprovedRequirement(
     ParsedApprovedTask[] Tasks,
     string Status,
     string PayloadHash,
-    ParsedApprovalMetadata Approval);
+    ParsedApprovalMetadata Approval,
+    bool RequiresSourceResolution = false,
+    int DependencyLinkCount = 0,
+    int WaveCount = 0,
+    string? ProjectName = null,
+    bool? ExecutionEligible = null);
 
 public sealed record ValidationOutcome(
     bool IsValid,
@@ -144,6 +149,16 @@ public static partial class ApprovedRequirementValidator
                 }
             }
 
+            var schemaVersion = ReadString(root, "schemaVersion", required: true, errors);
+            if (schemaVersion == "greenfield-1.0")
+            {
+                return ValidateLegacyGreenfield(root, rawJson, requireCanonicalBytes);
+            }
+
+            if (schemaVersion is not null && schemaVersion != "2.0" && schemaVersion != "3.0")
+                errors.Add($"Unsupported schemaVersion '{schemaVersion}'. Expected '2.0', '3.0', or 'greenfield-1.0'.");
+
+            var isV3 = schemaVersion == "3.0";
             var allowedTopKeys = new HashSet<string>(StringComparer.Ordinal)
             {
                 "schemaVersion", "id", "version", "supersedes", "projectId",
@@ -154,6 +169,13 @@ public static partial class ApprovedRequirementValidator
                 "acceptanceCriteria", "testingRequirements",
                 "tasks", "status", "payloadHash", "approval"
             };
+            if (isV3)
+            {
+                allowedTopKeys.Add("projectName");
+                allowedTopKeys.Add("executionEligible");
+                allowedTopKeys.Add("sourceBranch");
+                allowedTopKeys.Add("designIntent");
+            }
             var seenTopKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var prop in root.EnumerateObject())
             {
@@ -162,10 +184,6 @@ public static partial class ApprovedRequirementValidator
                 if (!allowedTopKeys.Contains(prop.Name))
                     errors.Add($"Unexpected top-level property '{prop.Name}'.");
             }
-
-            var schemaVersion = ReadString(root, "schemaVersion", required: true, errors);
-            if (schemaVersion is not null && schemaVersion != "2.0")
-                errors.Add($"Unsupported schemaVersion '{schemaVersion}'. Expected '2.0'.");
 
             var reqId = ReadString(root, "id", required: true, errors);
             if (reqId is not null)
@@ -205,13 +223,23 @@ public static partial class ApprovedRequirementValidator
             if (projectId is not null && !SlugRegex().IsMatch(projectId))
                 errors.Add($"Invalid projectId '{projectId}'. Expected kebab-case slug.");
 
-            var sourceRepo = ReadString(root, "sourceRepository", required: true, errors);
+            var sourceRepo = ReadString(root, "sourceRepository", required: !isV3, errors);
             if (sourceRepo is not null && !RepoSlugRegex().IsMatch(sourceRepo))
                 errors.Add($"Invalid sourceRepository '{sourceRepo}'. Expected 'owner/repo'.");
 
-            var sourceCommit = ReadString(root, "sourceCommit", required: true, errors);
+            var sourceCommit = ReadString(root, "sourceCommit", required: !isV3, errors);
             if (sourceCommit is not null && !CommitShaRegex().IsMatch(sourceCommit))
                 errors.Add($"Invalid sourceCommit '{sourceCommit}'. Expected 40-char lowercase SHA-1.");
+
+            var projectName = isV3 ? ReadString(root, "projectName", required: false, errors) : null;
+            bool? executionEligible = null;
+            if (isV3 && root.TryGetProperty("executionEligible", out var eeEl) && eeEl.ValueKind != JsonValueKind.Null)
+            {
+                if (eeEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    executionEligible = eeEl.GetBoolean();
+                else
+                    errors.Add("Field 'executionEligible' must be boolean or null.");
+            }
 
             var knowledgeCommit = ReadString(root, "knowledgeCommit", required: true, errors);
             if (knowledgeCommit is not null && !CommitShaRegex().IsMatch(knowledgeCommit))
@@ -284,20 +312,21 @@ public static partial class ApprovedRequirementValidator
             }
 
             if (errors.Count > 0 || schemaVersion is null || reqId is null || !version.HasValue || status is null ||
-                projectId is null || title is null || objective is null || sourceRepo is null || sourceCommit is null ||
+                projectId is null || title is null || objective is null || (!isV3 && (sourceRepo is null || sourceCommit is null)) ||
                 knowledgeCommit is null || !knowledgeRevision.HasValue || payloadHash is null || approval is null)
             {
                 return new ValidationOutcome(false, null, errors);
             }
 
+            var (linkCount, waveCount) = ComputeDagStats(tasks);
             var parsed = new ParsedApprovedRequirement(
                 schemaVersion,
                 reqId,
                 version.Value,
                 supersedes,
                 projectId,
-                sourceRepo,
-                sourceCommit,
+                sourceRepo ?? string.Empty,
+                sourceCommit ?? string.Empty,
                 knowledgeCommit,
                 knowledgeRevision.Value,
                 title,
@@ -313,10 +342,85 @@ public static partial class ApprovedRequirementValidator
                 tasks,
                 status,
                 payloadHash,
-                approval);
+                approval,
+                RequiresSourceResolution: isV3 || string.IsNullOrWhiteSpace(sourceRepo) || string.IsNullOrWhiteSpace(sourceCommit),
+                DependencyLinkCount: linkCount,
+                WaveCount: waveCount,
+                ProjectName: projectName,
+                ExecutionEligible: executionEligible);
 
             return new ValidationOutcome(true, parsed, errors);
         }
+    }
+
+    private static ValidationOutcome ValidateLegacyGreenfield(JsonElement root, string rawJson, bool requireCanonicalBytes)
+    {
+        var gfOutcome = GreenfieldRequirementValidator.ValidatePayload(rawJson, requireCanonicalBytes);
+        if (!gfOutcome.IsValid || gfOutcome.Parsed is null)
+            return new ValidationOutcome(false, null, gfOutcome.Errors);
+
+        var g = gfOutcome.Parsed;
+        var dummyErr = new List<string>();
+        var scope = ReadStringArray(root, "scope", 1, dummyErr);
+        var funcReqs = ReadStringArray(root, "functionalRequirements", 1, dummyErr);
+        var impactedMods = ReadStringArray(root, "impactedModules", 1, dummyErr);
+        var newMods = ReadStringArray(root, "newModules", 0, dummyErr);
+        var ac = ReadStringArray(root, "acceptanceCriteria", 1, dummyErr);
+        var tasks = g.Tasks.Select(t => new ParsedApprovedTask(
+            t.Id, t.Kind, t.Title, t.Description, t.Deliverable,
+            t.Scope, t.TechnicalRequirements, t.ModuleIds, t.DependsOn,
+            t.AcceptanceCriteria, t.Tests)).ToArray();
+
+        var parsed = new ParsedApprovedRequirement(
+            SchemaVersion: g.SchemaVersion,
+            RequirementId: g.RequirementId,
+            Version: g.Version,
+            Supersedes: g.Supersedes,
+            ProjectId: g.ProjectId,
+            SourceRepository: string.Empty,
+            SourceCommit: string.Empty,
+            KnowledgeCommit: g.KnowledgeCommit,
+            KnowledgeRevision: g.KnowledgeRevision,
+            Title: g.Title,
+            Objective: g.Objective,
+            Scope: scope,
+            OutOfScope: g.OutOfScope,
+            FunctionalRequirements: funcReqs,
+            TechnicalRequirements: g.TechnicalRequirements,
+            ImpactedModules: impactedMods,
+            NewModules: newMods,
+            AcceptanceCriteria: ac,
+            TestingRequirements: g.TestingRequirements,
+            Tasks: tasks,
+            Status: "approved",
+            PayloadHash: g.PayloadHash,
+            Approval: g.Approval,
+            RequiresSourceResolution: true,
+            DependencyLinkCount: g.DependencyLinkCount,
+            WaveCount: g.WaveCount,
+            ProjectName: g.ProjectName,
+            ExecutionEligible: g.ExecutionEligible);
+
+        return new ValidationOutcome(true, parsed, []);
+    }
+
+    public static (int LinkCount, int WaveCount) ComputeDagStats(ParsedApprovedTask[] tasks)
+    {
+        int linkCount = tasks.Sum(t => t.DependsOn.Length);
+        var remaining = tasks.ToDictionary(t => t.Id, t => new HashSet<string>(t.DependsOn, StringComparer.Ordinal), StringComparer.Ordinal);
+        int waves = 0;
+        while (remaining.Count > 0)
+        {
+            var ready = remaining.Where(kv => kv.Value.Count == 0).Select(kv => kv.Key).ToList();
+            if (ready.Count == 0) break;
+            waves++;
+            foreach (var r in ready) remaining.Remove(r);
+            foreach (var deps in remaining.Values)
+            {
+                foreach (var r in ready) deps.Remove(r);
+            }
+        }
+        return (linkCount, waves);
     }
 
     public static IReadOnlyList<string> VerifyPinnedKnowledgeSnapshot(ParsedApprovedRequirement parsed, string snapshotJson)
@@ -349,12 +453,16 @@ public static partial class ApprovedRequirementValidator
 
             if (projMatch is null)
             {
-                errors.Add($"Project '{parsed.ProjectId}' not found in pinned knowledge snapshot at commit {parsed.KnowledgeCommit}.");
+                if (!parsed.RequiresSourceResolution)
+                    errors.Add($"Project '{parsed.ProjectId}' not found in pinned knowledge snapshot at commit {parsed.KnowledgeCommit}.");
                 return errors;
             }
 
             var pVal = projMatch.Value;
-            if (pVal.TryGetProperty("source", out var srcObj) && srcObj.ValueKind == JsonValueKind.Object)
+            if (!parsed.RequiresSourceResolution &&
+                !string.IsNullOrWhiteSpace(parsed.SourceRepository) &&
+                !string.IsNullOrWhiteSpace(parsed.SourceCommit) &&
+                pVal.TryGetProperty("source", out var srcObj) && srcObj.ValueKind == JsonValueKind.Object)
             {
                 var snapRepo = srcObj.TryGetProperty("repository", out var rEl) ? rEl.GetString() : null;
                 var snapCommit = srcObj.TryGetProperty("commit", out var cEl) ? cEl.GetString() : null;
@@ -537,7 +645,8 @@ public static partial class ApprovedRequirementValidator
         CancellationToken ct)
     {
         var errors = new List<string>();
-        var expectedPath = $"requirements/approved/{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json";
+        var folder = string.Equals(parsed.SchemaVersion, "greenfield-1.0", StringComparison.Ordinal) ? "greenfield" : "approved";
+        var expectedPath = $"requirements/{folder}/{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json";
         if (!string.Equals(path, expectedPath, StringComparison.Ordinal) &&
             !path.EndsWith($"{parsed.ProjectId}/{parsed.RequirementId}/v{parsed.Version:D4}.json", StringComparison.Ordinal))
         {

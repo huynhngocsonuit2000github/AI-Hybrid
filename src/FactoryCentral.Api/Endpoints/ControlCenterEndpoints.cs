@@ -7,6 +7,7 @@ using FactoryCentral.Infrastructure.ControlCenter;
 using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.Git;
 using FactoryCentral.Infrastructure.GitHub;
+using FactoryCentral.Infrastructure.Jira;
 using FactoryCentral.Infrastructure.Persistence;
 using FactoryCentral.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
@@ -125,7 +126,9 @@ public static class ControlCenterEndpoints
 
             await using var db = await dbFactory.CreateDbContextAsync(ct);
             var provisioned = await db.RequirementJiraTickets.AsNoTracking()
-                .FirstOrDefaultAsync(t => t.JiraIssueKey == task.Task.IssueKey, ct);
+                .Where(t => t.JiraIssueKey == task.Task.IssueKey)
+                .OrderByDescending(t => t.RequirementVersion)
+                .FirstOrDefaultAsync(ct);
             if (provisioned is not null)
             {
                 var mapping = await db.RequirementJiraMappings.AsNoTracking()
@@ -153,7 +156,7 @@ public static class ControlCenterEndpoints
                 return Results.Conflict(new { error = $"Execution is disabled for project '{projectKey}'." });
 
             var provider = input.Provider ?? repo?.Config.PreferredProvider ?? "agy";
-            var timeout = Math.Clamp(input.TimeoutSeconds ?? 900, 60, 7200);
+            var timeout = Math.Clamp(input.TimeoutSeconds ?? store.GetDefaultTaskTimeoutSeconds(), 60, 7200);
             var (exec, created, alreadyDelivered, msg) = store.SubmitExecution(
                 task.Task.Id,
                 task.Task.IssueKey,
@@ -181,7 +184,7 @@ public static class ControlCenterEndpoints
             var projectKey = task.Task.IssueKey.Split('-')[0];
             var repo = store.GetRepositoryForProject(projectKey);
             var provider = input?.Provider ?? repo?.Config.PreferredProvider ?? "agy";
-            var timeout = Math.Clamp(input?.TimeoutSeconds ?? 900, 60, 7200);
+            var timeout = Math.Clamp(input?.TimeoutSeconds ?? store.GetDefaultTaskTimeoutSeconds(), 60, 7200);
             var (exec, created, alreadyDelivered, msg) = store.SubmitExecution(
                 task.Task.Id, task.Task.IssueKey, provider, input?.Verification, timeout,
                 input?.ApproveWithoutChecks ?? false, input?.DraftPr ?? false,
@@ -199,9 +202,17 @@ public static class ControlCenterEndpoints
             return Results.Ok(new { cancelled, execution = exec, message = msg });
         });
 
-        compat.MapPost("/jobs/{executionId}/retry", (string executionId, ControlCenterStore store, ExecutionOrchestratorService orch) =>
+        compat.MapPost("/jobs/{executionId}/retry", async (string executionId, ControlCenterStore store, ExecutionOrchestratorService orch, CancellationToken ct) =>
         {
-            var (found, retried, exec, msg) = store.RetryExecution(executionId);
+            var existing = store.GetExecution(executionId);
+            if (existing is null) return Results.NotFound();
+            var isRecovery = existing.Status == "Recovery Required";
+            var recovered = !isRecovery || await orch.CanRecoverAsync(existing, ct);
+            var (found, retried, exec, msg) = store.RetryExecution(
+                executionId,
+                recovered: recovered,
+                maxAttempts: 10,
+                resetAttemptCount: !isRecovery);
             if (!found) return Results.NotFound();
             if (retried) orch.WakeUp();
             return Results.Ok(new { retried, execution = exec, message = msg });
@@ -232,12 +243,43 @@ public static class ControlCenterEndpoints
             return d is null ? Results.NotFound() : Results.Ok(d);
         });
 
-        compat.MapPost("/deliveries/{taskId}/merged", (string taskId, ControlCenterStore store) =>
-            store.MarkDeliveryMerged(taskId) ? Results.Ok(new { marked = true }) : Results.NotFound());
+        compat.MapPost("/deliveries/{taskId}/merged", async (
+            string taskId,
+            ControlCenterStore store,
+            ExecutionOrchestratorService orch,
+            FactoryCentral.Infrastructure.Knowledge.KnowledgeFeedbackService? knowledgeFeedback,
+            CancellationToken ct) =>
+        {
+            if (!store.MarkDeliveryMerged(taskId))
+                return Results.NotFound();
+            orch.WakeUp();
+            var delivery = store.GetTaskDelivery(taskId, taskId);
+            store.RecordAuditLog(
+                delivery?.PreparationCorrelationId ?? taskId,
+                "pr_merged",
+                $"PR #{delivery?.PrNumber} ({delivery?.Branch}) marked merged via API.",
+                true,
+                delivery?.IssueKey);
+            if (delivery is not null && knowledgeFeedback is not null)
+            {
+                await knowledgeFeedback.EnqueueMergeEventAsync(
+                    delivery.RepositoryId, delivery.IssueKey, delivery.PrNumber,
+                    delivery.PrUrl, delivery.MergeCommitSha ?? delivery.RemoteCommitSha,
+                    "api_merge", ct: ct);
+            }
+            return Results.Ok(new { marked = true });
+        });
 
         compat.MapPost("/deliveries/{taskId}/closed", (string taskId, ControlCenterStore store) =>
         {
+            var delivery = store.GetTaskDelivery(taskId, taskId);
             store.MarkDeliveryClosedWithoutMerge(taskId);
+            store.RecordAuditLog(
+                delivery?.PreparationCorrelationId ?? taskId,
+                "pr_closed",
+                $"PR #{delivery?.PrNumber} ({delivery?.Branch}) marked closed without merge via API.",
+                true,
+                delivery?.IssueKey);
             return Results.Ok(new { closed = true });
         });
 
@@ -290,12 +332,13 @@ public static class ControlCenterEndpoints
             var delivery = store.GetTaskDelivery(rev.TaskId, rev.IssueKey);
             if (delivery is null) return Results.NotFound(new { error = "Delivery not found." });
             var repo = delivery.RepositoryId != Guid.Empty ? store.GetRepository(delivery.RepositoryId)?.Config : null;
+            var approveWithoutChecks = string.IsNullOrWhiteSpace(repo?.BuildCommand) || string.IsNullOrWhiteSpace(repo?.TestCommand);
             var (review, exec, created, msg) = store.SubmitReviewFix(
                 rev.IssueKey,
                 input?.Provider ?? repo?.PreferredProvider ?? "agy",
                 repo?.TestCommand ?? repo?.BuildCommand,
                 Math.Clamp(input?.TimeoutSeconds ?? 900, 60, 3600),
-                approveWithoutChecks: false);
+                approveWithoutChecks: approveWithoutChecks);
             if (created) orch.WakeUp();
             return Results.Ok(new { created, review, execution = exec, message = msg });
         });
@@ -403,7 +446,10 @@ public static class ControlCenterEndpoints
             var existing = store.GetRepository(id);
             if (existing is null) return Results.NotFound();
             RepositoryConfigDto dto;
-            try { dto = RepositoryValidation.Read(id, input); }
+            var requestedMode = string.IsNullOrWhiteSpace(input.AccessMode) ? "public" : input.AccessMode.Trim().ToLowerInvariant();
+            var keepExistingAuth = !input.ClearToken &&
+                (existing.Config.HasToken || string.Equals(existing.Config.AccessMode, requestedMode, StringComparison.OrdinalIgnoreCase));
+            try { dto = RepositoryValidation.Read(id, input, allowUnchangedExistingAuth: keepExistingAuth); }
             catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
             string? protectedTok = !string.IsNullOrWhiteSpace(input.Token) ? vaults.RepositoryTokens.Protect(id, input.Token.Trim()) : null;
             dto = dto with { HasToken = !input.ClearToken && (protectedTok is not null || input.CredentialId.HasValue || existing.Config.HasToken) };
@@ -480,7 +526,7 @@ public static class ControlCenterEndpoints
             }));
         });
 
-        v2.MapGet("/pool", async (FactoryCentralDbContext db, ControlCenterStore store, CancellationToken ct) =>
+        v2.MapGet("/pool", async (FactoryCentralDbContext db, ControlCenterStore store, SmartScheduler scheduler, IConfiguration config, CancellationToken ct) =>
         {
             var pool = store.ListWorkerPoolEntries();
             var assignments = store.GetWorkerProjectAssignments();
@@ -491,6 +537,8 @@ public static class ControlCenterEndpoints
                 .Where(e => e.WorkerId.HasValue && e.Status is "Preparing" or "Coding" or "Verifying" or "Delivering")
                 .GroupBy(e => e.WorkerId!.Value)
                 .ToDictionary(g => g.Key, g => g.First());
+            var eligibilityMap = await scheduler.EvaluatePoolEligibilityAsync(ct);
+            var dashboard = await scheduler.GetDashboardSummaryAsync(config, ct);
 
             return Results.Ok(pool.Select(p =>
             {
@@ -502,11 +550,8 @@ public static class ControlCenterEndpoints
                 var authState = mw is not null
                     ? mw.AuthState.ToString()
                     : (ai.Observation?.Authentication ?? "Unknown");
-                var dispatchReady = p.SchedulingEnabled && !p.IsPaused && !p.IsDraining &&
-                                    (mw is null || (mw.RuntimeState == Domain.Workers.RuntimeState.Running &&
-                                                    mw.AuthState == Domain.Workers.AuthState.Authenticated)) &&
-                                    !string.Equals(p.SshStatus, "needs_key", StringComparison.OrdinalIgnoreCase) &&
-                                    !string.Equals(p.SshStatus, "failed", StringComparison.OrdinalIgnoreCase);
+                eligibilityMap.TryGetValue(p.WorkerId, out var eligibility);
+                dashboard.WorkerIdleReasons.TryGetValue(p.WorkerId, out var idleDiag);
 
                 return new
                 {
@@ -514,7 +559,13 @@ public static class ControlCenterEndpoints
                     projectIds = projIds ?? [],
                     runtimeState,
                     authState,
-                    dispatchReady,
+                    dispatchReady = eligibility?.DispatchReady ?? false,
+                    schedulingState = eligibility?.SchedulingState ?? (!p.SchedulingEnabled ? "Disabled" : p.IsDraining ? "Draining" : p.IsPaused ? "Paused" : "Enabled"),
+                    eligibilityState = eligibility?.EligibilityState ?? "Unknown",
+                    eligibilityReason = eligibility?.Reason ?? "Pending evaluation",
+                    hasCapacity = eligibility?.HasCapacity ?? false,
+                    idleCategory = activeExec is not null ? null : (idleDiag?.Category ?? "No eligible task"),
+                    idleReason = activeExec is not null ? null : (idleDiag?.Reason ?? "No eligible task"),
                     aiSelection = ai.Selection,
                     aiObservation = ai.Observation,
                     activeExecution = activeExec is null ? null : new { activeExec.ExecutionId, activeExec.IssueKey, activeExec.Status, activeExec.Stage }
@@ -541,10 +592,12 @@ public static class ControlCenterEndpoints
                 return Results.Conflict(new { error = "Managed SSH private key is not available yet. Start or recreate the worker first." });
 
             var vaultKey = vaults.WorkerSshKeys.Protect(w.Id, plainKey);
-            var host = conn.SshHostPort.HasValue && !string.IsNullOrWhiteSpace(conn.HostBindAddress)
-                ? (conn.HostBindAddress == "0.0.0.0" ? "127.0.0.1" : conn.HostBindAddress)
+            var inContainer = string.Equals(Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER"), "true", StringComparison.OrdinalIgnoreCase);
+            var useHostLoopback = !inContainer && conn.SshHostPort.HasValue;
+            var host = useHostLoopback
+                ? (string.IsNullOrWhiteSpace(conn.HostBindAddress) || conn.HostBindAddress == "0.0.0.0" ? "127.0.0.1" : conn.HostBindAddress)
                 : (!string.IsNullOrWhiteSpace(conn.NetworkAlias) ? conn.NetworkAlias : conn.ContainerName);
-            var port = conn.SshHostPort ?? conn.SshInternalPort;
+            var port = useHostLoopback ? conn.SshHostPort!.Value : conn.SshInternalPort;
             var dto = new WorkerConfigDto(w.Id, w.DisplayName, host, port, conn.NetworkName, conn.SshUsername, w.LogicalWorkspacePath, conn.HostFingerprint ?? "");
             var row = store.SaveWorkerToPool(dto, vaultKey, isManagedWorker: true, resetPauseOnKey: true);
             store.SaveWorkerAi(w.Id, new WorkerAiConfiguration(new WorkerAiSelection(w.Provider)), null);
@@ -579,24 +632,54 @@ public static class ControlCenterEndpoints
             return removed ? Results.NoContent() : Results.Conflict(new { error = "Worker not in pool or has active executions." });
         });
 
-        v2.MapGet("/queue", async (ControlCenterStore store, SmartScheduler scheduler, CancellationToken ct) =>
+        v2.MapGet("/deliveries", (Guid? projectId, string? issueKey, ControlCenterStore store) =>
+            Results.Ok(store.ListPrDeliveryLifecycles(projectId, issueKey)));
+
+        v2.MapGet("/queue", async (ControlCenterStore store, SmartScheduler scheduler, IConfiguration config, CancellationToken ct) =>
         {
             var (items, stats) = store.ListExecutions(200, 0);
+            var lifecycle = store.GetQueueLifecycleMetadata();
+            var dashboard = await scheduler.GetDashboardSummaryAsync(config, ct);
             var diagnostics = new Dictionary<string, object?>();
-            foreach (var job in items.Where(e => e.Status == "Queued").Take(25))
+            foreach (var job in items.Where(e => e.Status == "Queued").Take(50))
             {
-                var eval = await scheduler.EvaluateJobAsync(job, probeLiveSsh: false, ct);
-                diagnostics[job.ExecutionId] = eval is null
-                    ? null
-                    : new
-                    {
-                        dispatchable = eval.SelectedWorker is not null,
-                        selectedWorker = eval.SelectedWorker?.DisplayName,
-                        reason = eval.BlockedReason,
-                        candidates = eval.CandidateDiagnostics.Take(5)
-                    };
+                var diag = await scheduler.BuildQueueDiagnosticAsync(job, ct);
+                diagnostics[job.ExecutionId] = new
+                {
+                    state = diag.State,
+                    dispatchable = diag.Dispatchable,
+                    selectedWorker = diag.SelectedWorker,
+                    reason = diag.Reason,
+                    rootBlockingIssue = diag.RootBlockingIssue,
+                    requirementVersion = diag.RequirementVersion,
+                    baselineClassification = diag.BaselineClassification,
+                    recoveryActionReason = diag.RecoveryActionReason,
+                    candidates = diag.Candidates
+                };
             }
-            return Results.Ok(new { items, stats, dispatchPaused = store.GetDispatchPaused(), schedulerDiagnostics = diagnostics });
+            return Results.Ok(new
+            {
+                items,
+                stats,
+                dispatchPaused = store.GetDispatchPaused(),
+                dashboard = new
+                {
+                    totalWorkers = dashboard.TotalWorkers,
+                    eligibleWorkers = dashboard.EligibleWorkers,
+                    busyWorkers = dashboard.BusyWorkers,
+                    idleEligibleWorkers = dashboard.IdleEligibleWorkers,
+                    unavailableWorkers = dashboard.UnavailableWorkers,
+                    runnableTasks = dashboard.RunnableTasks,
+                    dependencyBlockedTasks = dashboard.DependencyBlockedTasks,
+                    effectiveConcurrencyLimit = dashboard.EffectiveConcurrencyLimit,
+                    configuredConcurrencyLimit = dashboard.ConfiguredConcurrencyLimit,
+                    concurrencyMode = dashboard.ConcurrencyMode,
+                    workerUtilizationPercent = dashboard.WorkerUtilizationPercent
+                },
+                schedulerDiagnostics = diagnostics,
+                reviewVerdicts = lifecycle.ReviewVerdicts,
+                deliveryStatuses = lifecycle.DeliveryStatuses
+            });
         });
 
         // =====================================================================
@@ -670,7 +753,179 @@ public static class ControlCenterEndpoints
 
         v2.MapGet("/quota/overview", async (AiAccountService svc, CancellationToken ct) =>
             Results.Ok(await svc.GetQuotaOverviewAsync(ct)));
+
+        v2.MapPost("/jira/poll", async (string? projectKey, JiraTaskPollingService poller, CancellationToken ct) =>
+            Results.Ok(await poller.PollNowAsync(projectKey, ct)));
+
+        v2.MapPost("/pr-automation/run", async (string? issueKey, PrLifecycleAutomationService automation, CancellationToken ct) =>
+            Results.Ok(await automation.RunOnceAsync(issueKey, ct)));
+
+        // Quality Gates, Structured Review Findings, Visual QA & Engineering Feedback
+        v2.MapGet("/quality-gates/overview", async (FactoryCentralDbContext db, ControlCenterStore store, CancellationToken ct) =>
+        {
+            var deliveries = store.ListPrDeliveryLifecycles();
+            var stageCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                [FactoryCentral.Domain.Execution.PipelineStages.Coding] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.BuildVerification] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.FunctionalQa] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.VisualQa] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.Fixing] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.ReadyForMerge] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.DeployedAndVerified] = 0,
+                [FactoryCentral.Domain.Execution.PipelineStages.Blocked] = 0
+            };
+            foreach (var d in deliveries)
+            {
+                var st = d.PipelineStage ?? FactoryCentral.Domain.Execution.PipelineStages.BuildVerification;
+                stageCounts[st] = stageCounts.TryGetValue(st, out var cur) ? cur + 1 : 1;
+            }
+
+            var recentGates = await db.QualityGateRuns.AsNoTracking()
+                .OrderByDescending(g => g.CreatedAtUtc)
+                .Take(25)
+                .ToListAsync(ct);
+            var recentVisualQa = await db.VisualQaRuns.AsNoTracking()
+                .OrderByDescending(v => v.CreatedAtUtc)
+                .Take(20)
+                .ToListAsync(ct);
+            var feedback = store.ListEngineeringFeedback(limit: 20);
+            return Results.Ok(new { stageCounts, recentGates, recentVisualQa, feedback });
+        });
+
+        v2.MapGet("/quality-gates/tasks/{issueKey}", (string issueKey, ControlCenterStore store) =>
+        {
+            var key = issueKey.Trim().ToUpperInvariant();
+            var deliveries = store.ListPrDeliveryLifecycles(issueKey: key);
+            var delivery = deliveries.FirstOrDefault();
+            var task = store.GetTaskByIssueKey(key);
+            var taskId = delivery?.TaskId ?? task?.Task.Id ?? "";
+            var gates = store.ListQualityGateRuns(taskId: string.IsNullOrWhiteSpace(taskId) ? null : taskId, issueKey: key, limit: 25);
+            var findings = store.ListReviewFindings(taskId: string.IsNullOrWhiteSpace(taskId) ? null : taskId, issueKey: key);
+            var visualQaRuns = store.ListVisualQaRuns(taskId: string.IsNullOrWhiteSpace(taskId) ? null : taskId, issueKey: key, limit: 15);
+            var feedback = store.ListEngineeringFeedback(delivery?.RepositoryId, key, limit: 15);
+            var design = store.GetApprovedDesignArtifactByIssueKey(key);
+            return Results.Ok(new
+            {
+                issueKey = key,
+                taskId,
+                pipelineStage = delivery?.PipelineStage ?? task?.Task.ProcessingStatus ?? "Coding",
+                retryCount = delivery?.RetryCount ?? 0,
+                maxRetryLimit = delivery?.MaxRetryLimit ?? 4,
+                blockedReason = delivery?.BlockedReason,
+                latestGateRun = gates.FirstOrDefault(),
+                gateHistory = gates,
+                reviewFindings = findings,
+                latestVisualQa = visualQaRuns.FirstOrDefault(),
+                visualQaHistory = visualQaRuns,
+                engineeringFeedback = feedback,
+                designArtifact = design is null ? null : new
+                {
+                    design.Id,
+                    design.RequirementId,
+                    design.RequirementVersion,
+                    design.PayloadHash,
+                    design.ProjectId,
+                    design.TargetId,
+                    design.ArtifactSource,
+                    design.IsUiProject,
+                    design.UiFrameworkHint,
+                    design.AppArchetype,
+                    design.BrandName,
+                    design.DesignSpecSha256,
+                    design.ReferenceHtmlSha256,
+                    design.DesignIntentJson,
+                    design.ComponentSpecsJson,
+                    design.AcceptanceCriteriaJson,
+                    design.RoutesJson,
+                    design.CreatedAtUtc,
+                    previewUrl = $"/api/v2/quality-gates/design-artifacts/{Uri.EscapeDataString(design.Id)}/reference"
+                }
+            });
+        });
+
+        v2.MapGet("/quality-gates/design-artifacts/{artifactId}", async (string artifactId, FactoryCentralDbContext db, CancellationToken ct) =>
+        {
+            var art = await db.ApprovedDesignArtifacts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == artifactId, ct);
+            return art is null ? Results.NotFound() : Results.Ok(art);
+        });
+
+        v2.MapGet("/quality-gates/design-artifacts/{artifactId}/reference", async (string artifactId, FactoryCentralDbContext db, CancellationToken ct) =>
+        {
+            var art = await db.ApprovedDesignArtifacts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == artifactId, ct);
+            if (art is null || string.IsNullOrWhiteSpace(art.ReferenceHtml))
+                return Results.NotFound();
+            return Results.Content(art.ReferenceHtml, "text/html; charset=utf-8");
+        });
+
+        v2.MapPost("/quality-gates/tasks/{issueKey}/evaluate", async (string issueKey, string? phase,
+            ControlCenterStore store, ExecutionOrchestratorService? _, QualityGateEvaluatorService gates, CancellationToken ct) =>
+        {
+            var key = issueKey.Trim().ToUpperInvariant();
+            var del = store.ListPrDeliveryLifecycles(issueKey: key).FirstOrDefault();
+            var taskId = del?.TaskId ?? store.GetTaskByIssueKey(key)?.Task.Id;
+            if (string.IsNullOrWhiteSpace(taskId))
+                return Results.NotFound(new { error = $"Task {key} not found." });
+            var res = await gates.EvaluateTaskAsync(taskId, phase ?? "pre_merge", ct);
+            return res is null ? Results.NotFound(new { error = $"No delivery record found for {key}." }) : Results.Ok(res);
+        });
+
+        v2.MapPost("/quality-gates/tasks/{issueKey}/visual-qa", async (string issueKey,
+            ControlCenterStore store, GitHubClientService github, FactoryVaultRegistry vaults, VisualQaService visualQa, CancellationToken ct) =>
+        {
+            var key = issueKey.Trim().ToUpperInvariant();
+            var del = store.ListPrDeliveryLifecycles(issueKey: key).FirstOrDefault();
+            if (del is null)
+                return Results.NotFound(new { error = $"Open/merged PR delivery for {key} not found." });
+            var repo = store.GetRepository(del.RepositoryId);
+            var token = repo is null ? null : ResolveRepoToken(store, vaults, repo);
+            var prInfo = repo is null || string.IsNullOrWhiteSpace(token)
+                ? null
+                : await github.GetPullRequestConflictInfo(repo.Config.Url, del.PrNumber, token, ct);
+            var run = await visualQa.RunForDeliveryAsync(
+                del.TaskId,
+                prInfo?.HeadSha ?? del.RemoteCommitSha,
+                prInfo?.BaseSha ?? "",
+                ct);
+            return Results.Ok(run);
+        });
+
+        v2.MapPost("/quality-gates/tasks/{issueKey}/reopen", (string issueKey, ReopenTaskInput input,
+            ControlCenterStore store, ExecutionOrchestratorService orchestrator) =>
+        {
+            var reason = string.IsNullOrWhiteSpace(input.Reason) ? "Reopened for quality/visual remediation." : input.Reason.Trim();
+            var res = store.ReopenExistingTaskForCorrectiveWork(issueKey, reason);
+            if (!res.Found) return Results.NotFound(new { error = res.Message });
+            if (res.Reopened) orchestrator.WakeUp();
+            return Results.Ok(new { res.Reopened, res.Message, execution = res.Execution });
+        });
+
+        v2.MapGet("/quality-gates/artifacts/{runId}/{fileName}", (string runId, string fileName, ControlCenterStore store) =>
+        {
+            if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(fileName) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(fileName, @"^[a-zA-Z0-9_.-]+\.(png|json)$"))
+                return Results.BadRequest(new { error = "Invalid artifact name." });
+
+            var run = store.ListVisualQaRuns(limit: 200).FirstOrDefault(r => r.Id == runId);
+            if (run is null || string.IsNullOrWhiteSpace(run.ArtifactDir) || !Directory.Exists(run.ArtifactDir))
+                return Results.NotFound();
+
+            var root = Path.GetFullPath(run.ArtifactDir) + Path.DirectorySeparatorChar;
+            var fullPath = Path.GetFullPath(Path.Combine(run.ArtifactDir, fileName));
+            if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(fullPath))
+                return Results.NotFound();
+
+            var contentType = fileName.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                ? "image/png"
+                : "application/json";
+            return Results.File(fullPath, contentType);
+        });
+
+        v2.MapGet("/engineering-feedback", (Guid? repositoryId, string? issueKey, int? limit, ControlCenterStore store) =>
+            Results.Ok(store.ListEngineeringFeedback(repositoryId, issueKey, Math.Clamp(limit ?? 30, 1, 100))));
     }
+
+    public sealed record ReopenTaskInput(string? Reason = null);
 
     private static string? ResolveRepoToken(ControlCenterStore store, FactoryVaultRegistry vaults, StoredRepositoryRef repo)
     {

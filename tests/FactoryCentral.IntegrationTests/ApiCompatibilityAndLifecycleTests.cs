@@ -225,5 +225,13 @@ public class ApiCompatibilityAndLifecycleTests : IClassFixture<FactoryWebApplica
             provider = "agy"
         });
         Assert.Equal(HttpStatusCode.Conflict, blockedExec.StatusCode);
+
+        // 8. Quality Gate & Visual QA endpoints expose stage metrics & task quality bundle cleanly
+        var qgOverview = await c.GetFromJsonAsync<JsonElement>("/api/v2/quality-gates/overview");
+        Assert.True(qgOverview.TryGetProperty("stageCounts", out var sc));
+        Assert.True(sc.TryGetProperty("Blocked", out _));
+        var taskBundle = await c.GetFromJsonAsync<JsonElement>("/api/v2/quality-gates/tasks/ET-900");
+        Assert.Equal("ET-900", taskBundle.GetProperty("issueKey").GetString());
+        Assert.Equal(0, taskBundle.GetProperty("retryCount").GetInt32());
     }
 }

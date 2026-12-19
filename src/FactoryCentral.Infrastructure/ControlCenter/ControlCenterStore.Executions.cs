@@ -118,6 +118,247 @@ public sealed partial class ControlCenterStore
         finally { _writeLock.Exit(); }
     }
 
+    public sealed record RevisedTicketControlCenterResult(
+        string IssueKey,
+        string TaskId,
+        bool HasActiveOrMergedDelivery,
+        bool AlreadyReconciled,
+        bool PayloadInvalidated,
+        bool ExecutionRequeued,
+        string? NewExecutionId,
+        int CancelledExecutions);
+
+    public RevisedTicketControlCenterResult ReconcileRevisedTicket(
+        JiraIssueDto issue,
+        string site,
+        Guid? projectId,
+        string? projectName,
+        string provider,
+        int timeoutSeconds,
+        bool approveWithoutChecks,
+        string initialStatus,
+        string revJobIdentity,
+        int newVersion,
+        bool shouldAutoResume)
+    {
+        var now = Timestamp(DateTimeOffset.UtcNow);
+        var updated = Timestamp(issue.UpdatedAt);
+        var payload = JsonSerializer.Serialize(issue with { UpdatedAt = issue.UpdatedAt.ToUniversalTime() }, FactoryJson.Options);
+        var normalizedKey = issue.IssueKey.Trim().ToUpperInvariant();
+
+        string taskId;
+        bool hasDelivery = false;
+        bool alreadyReconciled = false;
+        bool payloadInvalidated = false;
+        bool executionRequeued = false;
+        string? newExecId = null;
+        int cancelledCount = 0;
+
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var task = db.JiraTasks.FirstOrDefault(t => t.JiraSite == site && t.IssueId == issue.IssueId)
+                       ?? db.JiraTasks.FirstOrDefault(t => t.IssueKey == normalizedKey);
+
+            if (task is null)
+            {
+                taskId = Guid.NewGuid().ToString("N");
+                task = new JiraTask
+                {
+                    Id = taskId,
+                    JiraSite = site,
+                    IssueId = issue.IssueId,
+                    IssueKey = normalizedKey,
+                    Summary = issue.Summary,
+                    JiraStatus = issue.Status,
+                    Priority = issue.Priority,
+                    ReceivedAt = now,
+                    LastReceivedAt = now,
+                    LastUpdatedAt = now,
+                    ProcessingStatus = "received",
+                    JiraUpdatedAt = updated,
+                    PayloadJson = payload
+                };
+                db.JiraTasks.Add(task);
+            }
+            else
+            {
+                taskId = task.Id;
+                if (!string.Equals(task.PayloadJson, payload, StringComparison.Ordinal) ||
+                    !string.Equals(task.Summary, issue.Summary, StringComparison.Ordinal))
+                {
+                    payloadInvalidated = true;
+                }
+                task.IssueKey = normalizedKey;
+                task.Summary = issue.Summary;
+                task.JiraStatus = issue.Status;
+                task.Priority = issue.Priority;
+                task.LastReceivedAt = now;
+                task.LastUpdatedAt = now;
+                task.JiraUpdatedAt = updated;
+                task.PayloadJson = payload;
+            }
+
+            UpsertJiraDependencyStateInDb(
+                db,
+                normalizedKey,
+                issue.Status,
+                issue.Labels,
+                isCodeTask: true,
+                isAccessible: true,
+                lastError: null,
+                issue.Dependencies,
+                now);
+
+            var activeOrMergedDelivery = db.TaskDeliveries.AsNoTracking()
+                .Any(d => (d.TaskId == taskId || d.IssueKey == normalizedKey) && d.ClosedWithoutMergeAt == null);
+            if (activeOrMergedDelivery)
+            {
+                hasDelivery = true;
+                db.SaveChanges();
+                QueueChanged?.Invoke();
+                return new(normalizedKey, taskId, true, false, payloadInvalidated, false, null, 0);
+            }
+
+            if (db.TaskExecutions.Any(e => e.JobIdentity == revJobIdentity))
+            {
+                alreadyReconciled = true;
+                var existingQueued = db.TaskExecutions.FirstOrDefault(e => e.TaskId == taskId && e.Status == "Queued");
+                if (existingQueued is not null)
+                {
+                    if (existingQueued.JobPayloadJson is not null)
+                    {
+                        existingQueued.JobPayloadJson = null;
+                        payloadInvalidated = true;
+                    }
+                    var evalExisting = EvaluateDependenciesInDb(db, normalizedKey);
+                    ApplyDependencyEvaluation(existingQueued, evalExisting, now);
+                }
+                db.SaveChanges();
+                QueueChanged?.Invoke();
+                return new(normalizedKey, taskId, false, true, payloadInvalidated, false, existingQueued?.ExecutionId, 0);
+            }
+
+            var staleInFlight = db.TaskExecutions.Where(e =>
+                e.TaskId == taskId &&
+                e.ExecutionType == "feature" &&
+                (e.Status == "Preparing" || e.Status == "Coding" || e.Status == "Verifying" ||
+                 e.Status == "Delivering" || e.Status == "Recovery Required")).ToList();
+            foreach (var stale in staleInFlight)
+            {
+                stale.Status = "Cancelled";
+                stale.Stage = "cancelled";
+                stale.FinishedAt = now;
+                stale.UpdatedAt = now;
+                stale.JobIdentity = null;
+                stale.ErrorMessage ??= $"Superseded by requirement v{newVersion}.";
+                stale.Logs += $"\n[{now}] Cancelled outdated execution superseded by requirement v{newVersion}.";
+                cancelledCount++;
+                payloadInvalidated = true;
+            }
+
+            if (shouldAutoResume)
+            {
+                var existingQueued = db.TaskExecutions.FirstOrDefault(e =>
+                    e.TaskId == taskId && e.ExecutionType == "feature" && e.Status == "Queued");
+
+                if (existingQueued is not null)
+                {
+                    existingQueued.RepositoryId = projectId ?? existingQueued.RepositoryId;
+                    existingQueued.RepositoryName = projectName ?? existingQueued.RepositoryName;
+                    existingQueued.Provider = provider;
+                    existingQueued.TimeoutSeconds = timeoutSeconds;
+                    existingQueued.ApproveWithoutChecks = approveWithoutChecks;
+                    existingQueued.JobPayloadJson = null;
+                    existingQueued.AiSelectionJson = null;
+                    existingQueued.ErrorMessage = null;
+                    existingQueued.ProviderFailure = null;
+                    existingQueued.DispatchBlockedReason = null;
+                    existingQueued.ScheduledForUtc = null;
+                    existingQueued.AttemptCount = 0;
+                    existingQueued.JobIdentity = revJobIdentity;
+                    existingQueued.Logs += $"\n[{now}] Requirement revised to v{newVersion}; invalidated cached prompt/payload and refreshed dependencies.";
+                    var eval = EvaluateDependenciesInDb(db, normalizedKey);
+                    ApplyDependencyEvaluation(existingQueued, eval, now);
+                    newExecId = existingQueued.ExecutionId;
+                    payloadInvalidated = true;
+                }
+                else
+                {
+                    newExecId = Guid.NewGuid().ToString("N");
+                    var newExec = new TaskExecution
+                    {
+                        ExecutionId = newExecId,
+                        TaskId = taskId,
+                        IssueKey = normalizedKey,
+                        RepositoryId = projectId,
+                        RepositoryName = projectName,
+                        Provider = provider,
+                        TimeoutSeconds = timeoutSeconds,
+                        ApproveWithoutChecks = approveWithoutChecks,
+                        DraftPr = false,
+                        Status = "Queued",
+                        Stage = "queued",
+                        Branch = $"feature/{normalizedKey}",
+                        AttemptCount = 0,
+                        JobIdentity = revJobIdentity,
+                        Logs = $"[{now}] Re-queued after requirement revision v{newVersion} reconciliation (prior execution history preserved).",
+                        CreatedAt = now,
+                        UpdatedAt = now,
+                        ExecutionType = "feature"
+                    };
+                    var eval = EvaluateDependenciesInDb(db, normalizedKey);
+                    ApplyDependencyEvaluation(newExec, eval, now);
+                    db.TaskExecutions.Add(newExec);
+                    executionRequeued = true;
+                    payloadInvalidated = true;
+                }
+
+                task.ProcessingStatus = "Queued";
+                task.LifecycleStatus = initialStatus;
+                task.LifecycleLabel = "ai-queued";
+                task.LifecycleReason = null;
+                task.LifecycleExecutionId = newExecId;
+                task.LifecycleComment = $"Reconciled requirement v{newVersion}; refreshed ticket payload and queued for execution.";
+                task.LifecycleVersion += 1;
+                task.JiraSyncError = null;
+            }
+            else
+            {
+                var queuedOld = db.TaskExecutions.Where(e =>
+                    e.TaskId == taskId && e.ExecutionType == "feature" && e.Status == "Queued").ToList();
+                foreach (var q in queuedOld)
+                {
+                    q.Status = "Cancelled";
+                    q.Stage = "cancelled";
+                    q.FinishedAt = now;
+                    q.UpdatedAt = now;
+                    q.JobIdentity = null;
+                    q.ErrorMessage = $"Superseded by requirement v{newVersion}; awaiting Ready for AI review.";
+                    q.Logs += $"\n[{now}] Cancelled queued v{newVersion - 1} execution pending Ready for AI review of v{newVersion}.";
+                    cancelledCount++;
+                    payloadInvalidated = true;
+                }
+
+                task.ProcessingStatus = "received";
+                task.LifecycleStatus = null;
+                task.LifecycleLabel = null;
+                task.LifecycleReason = null;
+                task.LifecycleComment = null;
+            }
+
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+
+        if (shouldAutoResume)
+            LifecycleChanged?.Invoke(taskId);
+        QueueChanged?.Invoke();
+
+        return new(normalizedKey, taskId, hasDelivery, alreadyReconciled, payloadInvalidated, executionRequeued, newExecId, cancelledCount);
+    }
+
     public (TaskExecution? Execution, bool Created, string Message) SubmitUtilityJob(
         string jobType, Guid repositoryId, string repositoryName, string targetBranch,
         string? commitSha, string payloadJson, string? idempotencyKey, int timeoutSeconds)
@@ -454,7 +695,7 @@ public sealed partial class ControlCenterStore
     }
 
     public (bool Found, bool Retried, TaskExecution? Execution, string Message) RetryExecution(
-        string executionId, bool recovered = false, int maxAttempts = 3)
+        string executionId, bool recovered = false, int maxAttempts = 3, bool resetAttemptCount = false)
     {
         var now = Timestamp(DateTimeOffset.UtcNow);
         _writeLock.Enter();
@@ -473,31 +714,74 @@ public sealed partial class ControlCenterStore
 
             if (existing.ExecutionType != "feature")
             {
-                if (existing.AttemptCount >= maxAttempts || JobResourceBusyInDb(db, existing, includeQueued: true))
+                if (db.TaskDeliveries.Any(d => d.TaskId == existing.TaskId &&
+                    (d.MergedAt != null || d.ClosedWithoutMergeAt != null)))
+                    return (true, false, existing, "This pull request has already been merged or closed.");
+
+                if ((!recovered && existing.AttemptCount >= maxAttempts) || JobResourceBusyInDb(db, existing, includeQueued: true))
                     return (true, false, existing, "The retry limit was reached or this PR already has queued or active work.");
 
-                existing.Status = "Queued";
-                existing.Stage = "queued";
-                if (existing.ProviderFailure is null) { existing.WorkerId = null; existing.WorkerName = null; }
-                existing.AiSelectionJson = null;
-                existing.StartedAt = null;
-                existing.FinishedAt = null;
-                existing.ErrorMessage = null;
-                existing.JobResultJson = null;
-                existing.AttemptCount += 1;
-                existing.UpdatedAt = now;
-                existing.Logs += $"\n[{now}] Explicit retry queued.";
+                var newExecId = Guid.NewGuid().ToString("N");
+                var priorError = string.IsNullOrWhiteSpace(existing.ErrorMessage) ? null : existing.ErrorMessage.Trim();
+                if (existing.Status == "Recovery Required")
+                {
+                    existing.Status = "Cancelled";
+                    existing.Stage = "cancelled";
+                    existing.FinishedAt = now;
+                    existing.UpdatedAt = now;
+                    existing.Logs += $"\n[{now}] Superseded by retry {newExecId}.";
+                }
+                existing.JobIdentity = null;
+                existing.ProviderFailure = null;
+
+                var nextAttemptCount = resetAttemptCount ? 0 : (recovered ? existing.AttemptCount : existing.AttemptCount + 1);
+                var logNote = priorError is null
+                    ? $"[{now}] Retried {existing.ExecutionType} from {existing.ExecutionId} (attempt {nextAttemptCount}/{maxAttempts})."
+                    : $"[{now}] Retried {existing.ExecutionType} from {existing.ExecutionId} (attempt {nextAttemptCount}/{maxAttempts}; previous error: {priorError}).";
+
+                retriedExec = new TaskExecution
+                {
+                    ExecutionId = newExecId,
+                    TaskId = existing.TaskId,
+                    IssueKey = existing.IssueKey,
+                    WorkerId = null,
+                    WorkerName = null,
+                    RepositoryId = existing.RepositoryId,
+                    RepositoryName = existing.RepositoryName,
+                    Provider = existing.Provider,
+                    Verification = existing.Verification,
+                    TimeoutSeconds = existing.TimeoutSeconds,
+                    ApproveWithoutChecks = existing.ApproveWithoutChecks,
+                    DraftPr = existing.DraftPr,
+                    Status = "Queued",
+                    Stage = "queued",
+                    Branch = existing.Branch ?? $"feature/{existing.IssueKey}",
+                    PrUrl = existing.PrUrl,
+                    PrNumber = existing.PrNumber,
+                    ExecutionType = existing.ExecutionType,
+                    BaseBranch = existing.BaseBranch,
+                    ExpectedHeadSha = existing.ExpectedHeadSha,
+                    BaseSha = existing.BaseSha,
+                    JobPayloadJson = existing.JobPayloadJson,
+                    Logs = logNote,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    Priority = existing.Priority,
+                    AttemptCount = nextAttemptCount
+                };
+                db.TaskExecutions.Add(retriedExec);
 
                 var rev = db.PrReviews.FirstOrDefault(r => r.ExecutionId == executionId);
-                if (rev is not null) { rev.Status = "Queued"; rev.UpdatedAt = now; }
+                if (rev is not null) { rev.ExecutionId = newExecId; rev.Status = "Queued"; rev.UpdatedAt = now; }
                 var fixRev = db.PrReviews.FirstOrDefault(r => r.FixExecutionId == executionId);
-                if (fixRev is not null) { fixRev.FixStatus = "Queued"; fixRev.UpdatedAt = now; }
+                if (fixRev is not null) { fixRev.FixExecutionId = newExecId; fixRev.FixStatus = "Queued"; fixRev.UpdatedAt = now; }
                 var conf = db.PrConflicts.FirstOrDefault(c => c.ExecutionId == executionId);
-                if (conf is not null) { conf.Status = "WaitingForWorker"; conf.AttemptCount += 1; conf.UpdatedAt = now; }
+                if (conf is not null) { conf.ExecutionId = newExecId; conf.Status = "WaitingForWorker"; conf.AttemptCount += 1; conf.UpdatedAt = now; }
 
+                var task = db.JiraTasks.FirstOrDefault(t => t.Id == existing.TaskId);
+                if (task is not null) task.ProcessingStatus = "Queued";
                 db.SaveChanges();
-                retriedExec = existing;
-                msg = "Retry queued.";
+                msg = $"Queued retry {existing.ExecutionType} execution {newExecId} for {existing.IssueKey}.";
             }
             else
             {
@@ -511,10 +795,22 @@ public sealed partial class ControlCenterStore
                      e.Status == "Recovery Required"));
                 if (activeOther is not null)
                     return (true, false, activeOther, $"Another execution ({activeOther.ExecutionId}) for {existing.IssueKey} is {activeOther.Status}.");
-                if (existing.AttemptCount >= maxAttempts)
+                if (!recovered && existing.AttemptCount >= maxAttempts)
                     return (true, false, existing, "The retry limit was reached.");
 
-                var canResumeDelivery = existing.AgentRunId is { } runId &&
+                var prevWorkerHealthy = false;
+                if (existing.WorkerId is { } prevWid)
+                {
+                    var prevPool = db.WorkerPool.AsNoTracking().FirstOrDefault(p => p.WorkerId == prevWid);
+                    var prevManaged = db.Workers.AsNoTracking().FirstOrDefault(w => w.Id == prevWid && !w.IsDeleted);
+                    prevWorkerHealthy = prevPool is not null && prevPool.SchedulingEnabled && !prevPool.IsPaused &&
+                                        !prevPool.IsDraining && prevPool.SshStatus == "connected" &&
+                                        (prevManaged is null || (prevManaged.RuntimeState == Domain.Workers.RuntimeState.Running &&
+                                                                 prevManaged.AuthState == Domain.Workers.AuthState.Authenticated));
+                }
+
+                var canResumeDelivery = prevWorkerHealthy &&
+                    existing.AgentRunId is { } runId &&
                     existing.CheckoutPath is not null &&
                     existing.PreparationCorrelationId is not null &&
                     existing.WorkerId is not null &&
@@ -545,8 +841,8 @@ public sealed partial class ControlCenterStore
                     ExecutionId = newExecId,
                     TaskId = existing.TaskId,
                     IssueKey = existing.IssueKey,
-                    WorkerId = canResumeDelivery || providerFailed ? existing.WorkerId : null,
-                    WorkerName = canResumeDelivery || providerFailed ? existing.WorkerName : null,
+                    WorkerId = canResumeDelivery ? existing.WorkerId : null,
+                    WorkerName = canResumeDelivery ? existing.WorkerName : null,
                     RepositoryId = existing.RepositoryId,
                     RepositoryName = existing.RepositoryName,
                     Provider = existing.Provider,
@@ -570,7 +866,7 @@ public sealed partial class ControlCenterStore
                     CreatedAt = now,
                     UpdatedAt = now,
                     Priority = existing.Priority,
-                    AttemptCount = existing.AttemptCount + 1,
+                    AttemptCount = resetAttemptCount ? 0 : (recovered ? existing.AttemptCount : existing.AttemptCount + 1),
                     ProviderFailure = providerFailed ? "Explicit provider retry" : null,
                     JobIdentity = savedIdentity
                 };
@@ -653,6 +949,146 @@ public sealed partial class ControlCenterStore
             }
         }
         finally { _writeLock.Exit(); }
+    }
+
+    public bool RequeueAfterProviderQuota(
+        string executionId,
+        string workerName,
+        string detail,
+        DateTimeOffset? delayUntilUtc = null,
+        int maxAttempts = 3)
+    {
+        var now = Timestamp(DateTimeOffset.UtcNow);
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var exec = db.TaskExecutions.FirstOrDefault(e => e.ExecutionId == executionId);
+            if (exec is null || exec.AttemptCount >= maxAttempts)
+                return false;
+
+            exec.AttemptCount += 1;
+            exec.Status = "Queued";
+            exec.Stage = "queued";
+            exec.WorkerId = null;
+            exec.WorkerName = null;
+            exec.AiAccountId = null;
+            exec.AgentRunId = null;
+            exec.CheckoutPath = null;
+            exec.PreparationCorrelationId = null;
+            exec.ErrorMessage = null;
+            exec.ProviderFailure = null;
+            exec.FinishedAt = null;
+            exec.DispatchBlockedReason = null;
+            exec.ScheduledForUtc = delayUntilUtc?.ToString("O");
+            exec.UpdatedAt = now;
+            exec.Logs += $"\n[{now}] Provider quota hit on {workerName} ({detail}); re-queued for an available worker (attempt {exec.AttemptCount}/{maxAttempts}).";
+
+            var eval = EvaluateDependenciesInDb(db, exec.IssueKey);
+            ApplyDependencyEvaluation(exec, eval, now);
+
+            var task = db.JiraTasks.FirstOrDefault(t => t.Id == exec.TaskId);
+            if (task is not null) task.ProcessingStatus = "Queued";
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+
+        QueueChanged?.Invoke();
+        return true;
+    }
+
+    public bool RequeueAfterWorkerFailure(
+        string executionId,
+        string workerName,
+        string category,
+        string detail,
+        int maxAttempts = 3)
+    {
+        var now = Timestamp(DateTimeOffset.UtcNow);
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var exec = db.TaskExecutions.FirstOrDefault(e => e.ExecutionId == executionId);
+            if (exec is null || exec.AttemptCount >= maxAttempts)
+                return false;
+
+            if (exec.ExecutionType != "feature" &&
+                db.TaskDeliveries.Any(d => d.TaskId == exec.TaskId && (d.MergedAt != null || d.ClosedWithoutMergeAt != null)))
+                return false;
+
+            exec.AttemptCount += 1;
+            exec.Status = "Queued";
+            exec.Stage = "queued";
+            exec.WorkerId = null;
+            exec.WorkerName = null;
+            exec.AiAccountId = null;
+            exec.AgentRunId = null;
+            exec.CheckoutPath = null;
+            exec.PreparationCorrelationId = null;
+            exec.ErrorMessage = null;
+            exec.ProviderFailure = null;
+            exec.FinishedAt = null;
+            exec.DispatchBlockedReason = null;
+            exec.ScheduledForUtc = null;
+            exec.UpdatedAt = now;
+            exec.Logs += $"\n[{now}] Worker {workerName} excluded ({category}: {detail}); failed over to queue for another eligible worker (attempt {exec.AttemptCount}/{maxAttempts}).";
+
+            if (exec.ExecutionType == "feature")
+            {
+                var eval = EvaluateDependenciesInDb(db, exec.IssueKey);
+                ApplyDependencyEvaluation(exec, eval, now);
+            }
+            else if (exec.ExecutionType == "pr_review")
+            {
+                var rev = db.PrReviews.FirstOrDefault(r => r.ExecutionId == executionId);
+                if (rev is not null) { rev.Status = "Queued"; rev.WorkerName = null; rev.UpdatedAt = now; }
+            }
+            else if (exec.ExecutionType == "review_fix")
+            {
+                var fixRev = db.PrReviews.FirstOrDefault(r => r.FixExecutionId == executionId);
+                if (fixRev is not null) { fixRev.FixStatus = "Queued"; fixRev.UpdatedAt = now; }
+            }
+            else if (exec.ExecutionType == "conflict_resolution")
+            {
+                var conf = db.PrConflicts.FirstOrDefault(c => c.ExecutionId == executionId);
+                if (conf is not null) { conf.Status = "WaitingForWorker"; conf.UpdatedAt = now; }
+            }
+
+            var task = db.JiraTasks.FirstOrDefault(t => t.Id == exec.TaskId);
+            if (task is not null) task.ProcessingStatus = "Queued";
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+
+        QueueChanged?.Invoke();
+        return true;
+    }
+
+    public void MarkWorkerAuthFailed(Guid workerId, Domain.Workers.AuthState authState, string detail)
+    {
+        _writeLock.Enter();
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var w = db.Workers.FirstOrDefault(x => x.Id == workerId && !x.IsDeleted);
+            if (w is not null)
+            {
+                w.AuthState = authState;
+                w.ErrorDetail = detail;
+            }
+            var pool = db.WorkerPool.FirstOrDefault(p => p.WorkerId == workerId);
+            if (pool is not null)
+            {
+                pool.IsPaused = true;
+                pool.PausedReason = detail;
+                pool.PausedAt = Timestamp(DateTimeOffset.UtcNow);
+                pool.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+            db.SaveChanges();
+        }
+        finally { _writeLock.Exit(); }
+        PoolChanged?.Invoke();
     }
 
     public bool MarkJiraClaimed(string executionId)
@@ -863,7 +1299,7 @@ public sealed partial class ControlCenterStore
         finally { _writeLock.Exit(); }
     }
 
-    private static bool JobResourceBusyInDb(FactoryCentralDbContext db, TaskExecution job, bool includeQueued)
+    internal static bool JobResourceBusyInDb(FactoryCentralDbContext db, TaskExecution job, bool includeQueued)
     {
         if (job.ExecutionType is "generate_plan" or "revise_plan") return false;
         if (job.ExecutionType is "initialize_knowledge" or "update_knowledge")
@@ -892,6 +1328,8 @@ public sealed partial class ControlCenterStore
             ((e.Status == "Preparing" || e.Status == "Coding" || e.Status == "Verifying" || e.Status == "Delivering" || e.Status == "Recovery Required") ||
              (includeQueued && e.Status == "Queued" && e.ExecutionType != "pr_review"))).ToList();
         return activeExecs.Any(e => e.TaskId == job.TaskId ||
-            (prNum.HasValue && e.PrNumber == prNum.Value && e.RepositoryId == repoId));
+            (prNum.HasValue && e.PrNumber == prNum.Value && e.RepositoryId == repoId) ||
+            (!string.IsNullOrWhiteSpace(job.Branch) && repoId.HasValue && e.RepositoryId == repoId &&
+             string.Equals(e.Branch, job.Branch, StringComparison.OrdinalIgnoreCase)));
     }
 }

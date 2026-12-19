@@ -12,7 +12,7 @@ import { A11yModule } from '@angular/cdk/a11y';
                role="dialog"
                aria-modal="true"
                [attr.aria-label]="title"
-               class="w-full max-w-2xl bg-white dark:bg-zinc-950 border-l border-zinc-200 dark:border-zinc-800 h-full flex flex-col shadow-xl"
+               [class]="'w-full ' + widthClass + ' bg-white dark:bg-zinc-950 border-l border-zinc-200 dark:border-zinc-800 h-full flex flex-col shadow-xl'"
                (click)="$event.stopPropagation()">
           <header class="px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3 shrink-0">
             <div class="min-w-0">
@@ -38,6 +38,7 @@ export class DetailDrawerComponent {
   @Input() open = false;
   @Input() title = '';
   @Input() subtitle = '';
+  @Input() widthClass = 'max-w-2xl';
   @Output() close = new EventEmitter<void>();
 
   @HostListener('document:keydown.escape')

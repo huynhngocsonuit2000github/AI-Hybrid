@@ -63,9 +63,25 @@ import { StatusBadgeComponent } from '../../shared/status-badge.component';
                   <td class="px-4 py-2.5 font-mono">{{ job.priority ?? 100 }}</td>
                   <td class="px-4 py-2.5">
                     @if (q.schedulerDiagnostics?.[job.executionId]; as diag) {
-                      <fc-status-badge [status]="diag.dispatchable ? 'Ready' : 'Blocked'"
-                                       [label]="diag.dispatchable ? ('Ready: ' + diag.selectedWorker) : 'Deferred'"></fc-status-badge>
-                      <div class="text-[11px] text-zinc-500 mt-1">{{ diag.reason || job.dispatchBlockedReason }}</div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <fc-status-badge [status]="diag.state || (diag.dispatchable ? 'Ready for Dispatch' : 'No Eligible Worker')"
+                                         [label]="diag.state === 'Ready for Dispatch' && diag.selectedWorker ? ('Ready: ' + diag.selectedWorker) : (diag.state || 'Deferred')"></fc-status-badge>
+                        @if (diag.requirementVersion) {
+                          <span class="px-1.5 py-0.5 rounded font-mono text-[10px] border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900">req v{{ diag.requirementVersion }}</span>
+                        }
+                        @if (diag.baselineClassification) {
+                          <span class="px-1.5 py-0.5 rounded font-mono text-[10px] border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900">{{ diag.baselineClassification }}</span>
+                        }
+                        @if (diag.rootBlockingIssue) {
+                          <span class="px-1.5 py-0.5 rounded font-mono text-[10px] bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900">Root blocker: {{ diag.rootBlockingIssue }}</span>
+                        }
+                      </div>
+                      @if (diag.reason || job.dispatchBlockedReason) {
+                        <div class="text-[11px] text-zinc-600 dark:text-zinc-300 mt-1">{{ diag.reason || job.dispatchBlockedReason }}</div>
+                      }
+                      @if (diag.recoveryActionReason && !diag.dispatchable) {
+                        <div class="text-[11px] text-zinc-500 mt-0.5">Recovery: {{ diag.recoveryActionReason }}</div>
+                      }
                     } @else {
                       <span class="text-zinc-400">{{ job.dispatchBlockedReason || 'Pending evaluation' }}</span>
                     }

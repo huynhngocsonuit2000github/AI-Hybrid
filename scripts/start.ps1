@@ -14,6 +14,17 @@ if ($LocalDev) {
     }
     $env:Factory__DbPath = Join-Path $env:Factory__DataDir "factory-central.db"
     $env:Factory__KeysDir = Join-Path $env:Factory__DataDir "keys"
+    if (-not $env:Factory__SystemEncryptionKey) {
+        New-Item -ItemType Directory -Force -Path $env:Factory__KeysDir | Out-Null
+        $sysKeyFile = Join-Path $env:Factory__KeysDir "system-encryption.key"
+        if (-not (Test-Path $sysKeyFile)) {
+            $bytes = New-Object byte[] 32
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+            [System.IO.File]::WriteAllText($sysKeyFile, [Convert]::ToBase64String($bytes))
+        }
+        $env:Factory__SystemEncryptionKey = ([System.IO.File]::ReadAllText($sysKeyFile)).Trim()
+    }
     dotnet run --project (Join-Path $root "src\FactoryCentral.Api\FactoryCentral.Api.csproj")
     exit $LASTEXITCODE
 }
