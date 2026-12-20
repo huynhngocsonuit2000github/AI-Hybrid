@@ -27,7 +27,8 @@ describe('Factory Central V2.1 Simplified Navigation', () => {
     ]);
     expect(WORKSPACES.find(w => w.id === 'requirements')?.items.map(i => i.route)).toEqual([
       '/requirements',
-      '/requirements/history'
+      '/requirements/history',
+      '/requirements/design-artifacts'
     ]);
     expect(WORKSPACES.find(w => w.id === 'settings')?.items.map(i => i.route)).toEqual([
       '/settings/general',
