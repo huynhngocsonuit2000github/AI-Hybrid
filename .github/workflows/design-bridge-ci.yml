@@ -34,6 +34,14 @@ jobs:
           test -f "$RUNNER_TEMP/api/DesignBridge/design-artifact-bridge.py"
           test -f "$RUNNER_TEMP/api/DesignBridge/design-artifacts.cjs"
           test -f "$RUNNER_TEMP/api/DesignBridge/visual-qa.cjs"
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Frontend dependencies
         run: npm ci --prefix src/FactoryCentral.Web --no-audit --no-fund
       - name: Frontend tests

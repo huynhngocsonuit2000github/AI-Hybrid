@@ -64,6 +64,11 @@ public class KnowledgeFeedbackLoopTests : IClassFixture<FactoryWebApplicationFac
         var feedback = _factory.Services.GetRequiredService<KnowledgeFeedbackService>();
         var prAuto = _factory.Services.GetRequiredService<PrLifecycleAutomationService>();
 
+        // Manually drive the hosted services below to make injected failure and recovery
+        // phases deterministic; production scheduling remains unchanged.
+        await feedback.StopAsync(CancellationToken.None);
+        await prAuto.StopAsync(CancellationToken.None);
+
         using var client = _factory.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions { HandleCookies = true });
         var sess0 = await client.GetFromJsonAsync<JsonElement>("/api/v1/session");
         if (sess0.GetProperty("setupRequired").GetBoolean())
@@ -469,6 +474,8 @@ public class KnowledgeFeedbackLoopTests : IClassFixture<FactoryWebApplicationFac
         Assert.Null(committedFiles.GetValueOrDefault($"docs/knowledge-sync/{projSlug}.json"));
 
         // 3. Simulate manual merge on GitHub for KBE-1 -> PrLifecycleAutomation detects manual merge -> enqueues KnowledgeSync
+        failKnowledgeMergeOnce = true;
+        failJiraRead = true;
         kbe1MergedOnGitHub = true;
         await prAuto.RunOnceAsync();
         var ovAfterDetect = await client.GetFromJsonAsync<KnowledgeSyncOverviewPayload>($"/api/v2/knowledge-sync/overview?projectId={projSlug}");
@@ -481,8 +488,6 @@ public class KnowledgeFeedbackLoopTests : IClassFixture<FactoryWebApplicationFac
         Assert.Single(ovIdemp!.Jobs);
 
         // 4. Test GitHub concurrent modification conflict handling + partial Jira failure isolation
-        failKnowledgeMergeOnce = true;
-        failJiraRead = true;
         await feedback.RunOnceAsync();
 
         // Wait briefly in case background HostedService claimed the wakeup signal first
