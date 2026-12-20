@@ -12,7 +12,7 @@ namespace FactoryCentral.IntegrationTests;
 
 public class RequirementSyncAndJiraIntegrationTests : IClassFixture<FactoryWebApplicationFactory>
 {
-    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\entertainment-req-v1.json");
+    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "entertainment-req-v1.json")));
     private static readonly string RealEntertainmentJson = Encoding.UTF8.GetString(RealEntertainmentBytes);
     private readonly FactoryWebApplicationFactory _factory;
 

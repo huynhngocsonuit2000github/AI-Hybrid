@@ -222,7 +222,7 @@ public class KnowledgeProjectionAndAnalyzerTests
     [Fact]
     public void JiraSyncSnapshotValidator_ValidatesSchema12PrLinksAndProgress()
     {
-        var raw = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+        var raw = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "personal-expense-tracker-v1.json")));
         var approved = ApprovedRequirementValidator.ValidatePayloadBytes(raw).Parsed!;
         var tasks = approved.Tasks.Select((t, i) => new JiraSyncTaskEntry(
             t.Id, $"PERSONAL-{i + 1}", i == 0 ? "Done" : "To Do",

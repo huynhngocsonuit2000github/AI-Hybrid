@@ -37,6 +37,7 @@ export const routes: Routes = [
   { path: 'requirements/overview', redirectTo: '/requirements', pathMatch: 'full' },
   { path: 'requirements/incoming', redirectTo: '/requirements', pathMatch: 'full' },
   { path: 'requirements/history', component: ReqHistoryComponent },
+  { path: 'requirements/design-artifacts', loadComponent: () => import('./workspaces/requirements/design-uploads.component').then(m => m.DesignUploadsComponent) },
   { path: 'requirements/mapping', redirectTo: '/control-center/projects', pathMatch: 'full' },
 
   { path: 'deployments', loadComponent: () => import('./workspaces/deployments/deployments.component').then(m => m.DeploymentsComponent) },

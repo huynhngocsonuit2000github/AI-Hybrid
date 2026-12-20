@@ -140,6 +140,12 @@ public class AutomatedRequirementIntakeTests : IClassFixture<FactoryWebApplicati
         var scheduler = _factory.Services.GetRequiredService<SmartScheduler>();
         var feedback = _factory.Services.GetRequiredService<KnowledgeFeedbackService>();
 
+        // The cycle, polling and feedback services are driven explicitly by this integration
+        // test; stop their scheduled loops so crash recovery and log assertions cannot race.
+        await sync.StopAsync(CancellationToken.None);
+        await poller.StopAsync(CancellationToken.None);
+        await feedback.StopAsync(CancellationToken.None);
+
         // Stop background ExecutionOrchestratorService in this test host so it doesn't race or
         // invalidate the synthetic worker's SshStatus by probing mock 127.0.0.1:2222 over real SSH.
         var orchestrator = _factory.Services
@@ -965,7 +971,7 @@ public class AutomatedRequirementIntakeTests : IClassFixture<FactoryWebApplicati
         }
 
         // Verify diagnostics appear in System Logs and Processing History
-        var logsRes = await client.GetFromJsonAsync<JsonElement>("/api/v2/logs?limit=100");
+        var logsRes = await client.GetFromJsonAsync<JsonElement>("/api/v2/logs?limit=500");
         var intakeMsgs = logsRes.GetProperty("intake").EnumerateArray().Select(x => x.GetProperty("outcome").GetString()).ToArray();
         Assert.Contains("auto_sync_enabled", intakeMsgs);
         Assert.Contains("auto_ready_for_ai", intakeMsgs);
