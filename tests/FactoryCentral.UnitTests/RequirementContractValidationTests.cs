@@ -13,8 +13,8 @@ namespace FactoryCentral.UnitTests;
 
 public class RequirementContractValidationTests
 {
-    private static readonly string OfficialSampleJson = File.ReadAllText(@"D:\AI-Hybrid\contracts\requirement.approved.example.json");
-    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\entertainment-req-v1.json");
+    private static readonly string OfficialSampleJson = File.ReadAllText(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "contracts", "requirement.approved.example.json")));
+    private static readonly byte[] RealEntertainmentBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "entertainment-req-v1.json")));
     private static readonly string RealEntertainmentJson = Encoding.UTF8.GetString(RealEntertainmentBytes);
 
     private static string Reapprove(Dictionary<string, object?> dict)
@@ -603,7 +603,7 @@ public class RequirementContractValidationTests
     public void UnifiedV3_And_PocFixtures_ValidateSchemaCanonicalHashAndDagStats()
     {
         // 1. Personal Expense Tracker (legacy greenfield-1.0 unified reader)
-        var expenseBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+        var expenseBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "personal-expense-tracker-v1.json")));
         var expenseOutcome = ApprovedRequirementValidator.ValidatePayloadBytes(expenseBytes);
         Assert.True(expenseOutcome.IsValid, string.Join("; ", expenseOutcome.Errors));
         var exp = expenseOutcome.Parsed!;
@@ -615,7 +615,7 @@ public class RequirementContractValidationTests
         Assert.True(exp.RequiresSourceResolution);
 
         // 2. Todo App (legacy greenfield-1.0 unified reader)
-        var todoBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\todo-app-greenfield-v1.json");
+        var todoBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "todo-app-greenfield-v1.json")));
         var todoOutcome = ApprovedRequirementValidator.ValidatePayloadBytes(todoBytes);
         Assert.True(todoOutcome.IsValid, string.Join("; ", todoOutcome.Errors));
         var todo = todoOutcome.Parsed!;
@@ -648,7 +648,7 @@ public class RequirementContractValidationTests
     [Fact]
     public void JiraSyncSnapshotValidator_ValidatesSchema11_States_AndRejectsReversedLinksOrDisallowedFields()
     {
-        var expenseBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+        var expenseBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "personal-expense-tracker-v1.json")));
         var approved = ApprovedRequirementValidator.ValidatePayloadBytes(expenseBytes).Parsed!;
 
         var tasks = approved.Tasks

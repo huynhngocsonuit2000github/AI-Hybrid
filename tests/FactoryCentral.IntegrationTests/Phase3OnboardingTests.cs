@@ -17,9 +17,9 @@ namespace FactoryCentral.IntegrationTests;
 public class Phase3OnboardingTests : IClassFixture<FactoryWebApplicationFactory>
 {
     private readonly FactoryWebApplicationFactory _factory;
-    private static readonly byte[] TodoGreenfieldBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\todo-app-greenfield-v1.json");
+    private static readonly byte[] TodoGreenfieldBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "todo-app-greenfield-v1.json")));
     private static readonly string TodoGreenfieldJson = Encoding.UTF8.GetString(TodoGreenfieldBytes);
-    private static readonly byte[] ExpenseBytes = File.ReadAllBytes(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+    private static readonly byte[] ExpenseBytes = File.ReadAllBytes(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "personal-expense-tracker-v1.json")));
     private static readonly string ExpenseJson = Encoding.UTF8.GetString(ExpenseBytes);
 
     public Phase3OnboardingTests(FactoryWebApplicationFactory factory) => _factory = factory;

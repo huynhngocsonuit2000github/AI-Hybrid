@@ -23,7 +23,7 @@ namespace FactoryCentral.IntegrationTests;
 public class KnowledgeFeedbackLoopTests : IClassFixture<FactoryWebApplicationFactory>
 {
     private readonly FactoryWebApplicationFactory _factory;
-    private static readonly string ExpenseJson = File.ReadAllText(@"D:\AI-Hybrid\tests\Fixtures\personal-expense-tracker-v1.json");
+    private static readonly string ExpenseJson = File.ReadAllText(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "Fixtures", "personal-expense-tracker-v1.json")));
 
     public KnowledgeFeedbackLoopTests(FactoryWebApplicationFactory factory) => _factory = factory;
 

@@ -20,6 +20,12 @@ jobs:
           node-version: '22'
       - name: Validate design transport (74 PNG / 77 files, recovery and rejection)
         run: python3 tests/design-bridge/test_bridge.py
+      - name: Install pinned Playwright for existing visual integration tests
+        run: |
+          npm install --prefix /tmp/pw-runner --no-save playwright@1.55.0
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null; then
+            /tmp/pw-runner/node_modules/.bin/playwright install chromium --with-deps
+          fi
       - name: Backend tests
         run: dotnet test FactoryCentral.slnx --configuration Release
       - name: Verify bridge publish output
