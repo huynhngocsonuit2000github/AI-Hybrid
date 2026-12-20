@@ -392,6 +392,15 @@ public sealed class QualityGateEvaluatorService
             !string.Equals(run.RequirementId, requirementId, StringComparison.OrdinalIgnoreCase))
             return (QualityGateStatuses.Stale, "Visual QA evidence is bound to a different requirement payload hash.", link);
 
+        if (target is not null && !string.IsNullOrWhiteSpace(target.ArtifactBundleSha256) &&
+            !string.IsNullOrWhiteSpace(run.DesignArtifactHash) &&
+            !string.Equals(run.DesignArtifactHash, target.ArtifactBundleSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return (QualityGateStatuses.Stale,
+                $"Visual QA design artifact bundle '{run.DesignArtifactHash}' does not match approved bundle '{target.ArtifactBundleSha256}'.",
+                link);
+        }
+
         if (target is not null && !string.IsNullOrWhiteSpace(target.SpecSha256))
         {
             if (!string.Equals(run.SpecSha256, target.SpecSha256, StringComparison.OrdinalIgnoreCase) ||
@@ -443,6 +452,17 @@ public sealed class QualityGateEvaluatorService
         var expectedMinCases = target is not null && target.ExpectedCaseCount > 0 ? target.ExpectedCaseCount : 1;
         if (run.TotalCases < expectedMinCases || run.PassedCases < expectedMinCases || run.FailedCases > 0)
             return (QualityGateStatuses.Failed, $"Visual QA passed {run.PassedCases}/{run.TotalCases} cases (required: {expectedMinCases}).", link);
+
+        var hasRasterAssets = target?.BoundAssets?.Any(a => a.IsRasterImage) == true;
+        if (hasRasterAssets)
+        {
+            if (run.ImagesCompared <= 0)
+                return (QualityGateStatuses.Failed, "Visual QA did not compare rendered application screenshots against approved reference images.", link);
+
+            var expectedRequiredScreens = target?.BoundScreens?.Count(s => s.Required) ?? 0;
+            if (expectedRequiredScreens > 0 && run.ScreensVerified < expectedRequiredScreens)
+                return (QualityGateStatuses.Failed, $"Visual QA verified only {run.ScreensVerified}/{expectedRequiredScreens} required approved design screens.", link);
+        }
 
         if (string.IsNullOrWhiteSpace(run.ArtifactDir) || !Directory.Exists(run.ArtifactDir))
             return (QualityGateStatuses.Missing, "Visual QA screenshot artifact directory does not exist on host.", link);

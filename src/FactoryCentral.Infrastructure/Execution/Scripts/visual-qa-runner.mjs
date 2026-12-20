@@ -222,6 +222,27 @@ function buildUnifiedCases(spec, verifier) {
           })
     : [{ id: 'home', label: 'Home', path: '/', fallbackPaths: ['/'], required: true, authRequired: false }];
 
+  const refImgs = Array.isArray(cfg?.referenceImages) ? cfg.referenceImages : [];
+  const hasExplicitScreensSpec = Array.isArray(spec?.screens) && spec.screens.length > 0 && Boolean(cfg?.specPath);
+  const manifestCases = !hasExplicitScreensSpec && refImgs.length > 0;
+  if (manifestCases) {
+    return refImgs.map((img, i) => ({
+      key: `${img.screenId}/${img.assetId || i}/${img.width || 1440}x${img.height || 900}/${img.theme || 'light'}/${img.state || 'default'}`,
+      id: img.screenId || 'home',
+      state: img.state || 'default',
+      label: img.screenId || 'Home',
+      path: img.route || (img.screenId === 'home' ? '/' : `/${img.screenId}`),
+      fallbackPaths: ['/'],
+      width: Number(img.width) || 1440,
+      height: Number(img.height) || 900,
+      theme: img.theme || 'light',
+      reference: i === 0,
+      required: img.required !== false,
+      authRequired: false,
+      refImage: img
+    }));
+  }
+
   const cases = [];
   screens.forEach((scr, idx) => {
     if (scr.required || idx === 0) {
@@ -482,8 +503,11 @@ async function run() {
   const exe = resolveBrowserExecutable(cfg.browserExecutablePath);
 
   const hasDesignSpec = Boolean(cfg.specPath && fs.existsSync(cfg.specPath));
-  const hasReferenceHtml = Boolean(cfg.referencePath && fs.existsSync(cfg.referencePath));
+  const hasReferenceHtml = Boolean(cfg.referencePath && fs.existsSync(cfg.referencePath) &&
+    cfg.referencePath.toLowerCase().endsWith('.html'));
   const hasExternalVerifier = Boolean(cfg.verifierScriptPath && fs.existsSync(cfg.verifierScriptPath));
+  const refImages = Array.isArray(cfg.referenceImages) ? cfg.referenceImages : [];
+  const thresholds = cfg.thresholds || { maxMeanPixelDiffRatio: 0.45, minLuminanceVariance: 4.0, minStructuralSimilarity: 0.50 };
 
   const specBytes = hasDesignSpec ? fs.readFileSync(cfg.specPath) : Buffer.from('{}');
   const referenceBytes = hasReferenceHtml ? fs.readFileSync(cfg.referencePath) : Buffer.from('');
@@ -512,12 +536,97 @@ async function run() {
   const cases = buildUnifiedCases(spec, verifier);
   const captures = [];
   const manifest = [];
+  const screenResults = [];
   const globalConsoleErrors = [];
   const globalApiFailures = [];
   const overallIssues = [];
   const deviations = [];
   const refGeometryCache = new Map();
   const themeBodyBgByScreen = new Map();
+  let imagesCompared = 0;
+
+  async function compareScreenshotToReference(actualPngPath, refImgMeta, safeName) {
+    if (!refImgMeta || !refImgMeta.localPath || !fs.existsSync(refImgMeta.localPath)) return null;
+    const actualBuf = fs.readFileSync(actualPngPath);
+    const refBuf = fs.readFileSync(refImgMeta.localPath);
+    const refMime = refImgMeta.mediaType || 'image/png';
+    const actualB64 = `data:image/png;base64,${actualBuf.toString('base64')}`;
+    const refB64 = `data:${refMime};base64,${refBuf.toString('base64')}`;
+    const cmpPage = await browser.newPage();
+    try {
+      const metrics = await cmpPage.evaluate(async ({ aSrc, rSrc }) => {
+        const loadImg = (src) => new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error('Image decode failed'));
+          im.src = src;
+        });
+        const [aImg, rImg] = await Promise.all([loadImg(aSrc), loadImg(rSrc)]);
+        const gw = 64, gh = 48;
+        const sample = (im) => {
+          const cv = document.createElement('canvas');
+          cv.width = gw; cv.height = gh;
+          const ctx = cv.getContext('2d');
+          ctx.drawImage(im, 0, 0, gw, gh);
+          return ctx.getImageData(0, 0, gw, gh).data;
+        };
+        const aData = sample(aImg);
+        const rData = sample(rImg);
+        let diffSum = 0, lumaDiffSum = 0, aLumaSum = 0, aLumaSq = 0, rLumaSum = 0;
+        const n = gw * gh;
+        for (let i = 0; i < n; i++) {
+          const idx = i * 4;
+          const ar = aData[idx], ag = aData[idx + 1], ab = aData[idx + 2];
+          const rr = rData[idx], rg = rData[idx + 1], rb = rData[idx + 2];
+          diffSum += (Math.abs(ar - rr) + Math.abs(ag - rg) + Math.abs(ab - rb)) / (3 * 255);
+          const aL = 0.299 * ar + 0.587 * ag + 0.114 * ab;
+          const rL = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+          lumaDiffSum += Math.abs(aL - rL) / 255;
+          aLumaSum += aL;
+          aLumaSq += aL * aL;
+          rLumaSum += rL;
+        }
+        const aMean = aLumaSum / n;
+        const rMean = rLumaSum / n;
+        const aVar = Math.max(0, (aLumaSq / n) - (aMean * aMean));
+        const aStd = Math.sqrt(aVar);
+
+        // Render side-by-side comparison strip
+        const outW = 640, outH = 220;
+        const outCv = document.createElement('canvas');
+        outCv.width = outW * 2; outCv.height = outH;
+        const octx = outCv.getContext('2d');
+        octx.fillStyle = '#111827';
+        octx.fillRect(0, 0, outCv.width, outCv.height);
+        octx.drawImage(rImg, 0, 20, outW, outH - 20);
+        octx.drawImage(aImg, outW, 20, outW, outH - 20);
+        octx.fillStyle = '#e5e7eb';
+        octx.font = 'bold 12px sans-serif';
+        octx.fillText('APPROVED REFERENCE', 8, 14);
+        octx.fillText('ACTUAL APPLICATION', outW + 8, 14);
+        const sideBySide = outCv.toDataURL('image/png').split(',')[1];
+
+        return {
+          actualWidth: aImg.naturalWidth,
+          actualHeight: aImg.naturalHeight,
+          refWidth: rImg.naturalWidth,
+          refHeight: rImg.naturalHeight,
+          meanPixelDiffRatio: Number((diffSum / n).toFixed(4)),
+          structuralSimilarity: Number((1 - (lumaDiffSum / n)).toFixed(4)),
+          actualLuminanceStd: Number(aStd.toFixed(2)),
+          actualMeanLuminance: Number(aMean.toFixed(2)),
+          refMeanLuminance: Number(rMean.toFixed(2)),
+          sideBySideB64: sideBySide
+        };
+      }, { aSrc: actualB64, rSrc: refB64 });
+
+      const cmpName = `compare_${safeName}.png`;
+      fs.writeFileSync(path.join(cfg.artifactDir, cmpName), Buffer.from(metrics.sideBySideB64, 'base64'));
+      return { ...metrics, comparisonFileName: cmpName, sideBySideB64: undefined };
+    } finally {
+      await cmpPage.close();
+    }
+  }
 
   try {
     // 1. Measure reference HTML baseline geometry in memory (never written to manifest as actual evidence!)
@@ -702,17 +811,67 @@ async function run() {
 
       const buf = await page.screenshot({ path: actualPath, fullPage: false, animations: 'disabled' });
       const actualSha = sha256(buf);
+
+      // Compare against approved reference image if one matches this screen/theme/state/viewport
+      let imgCmp = null;
+      const matchedRefImg = c.refImage || refImages.find(ri =>
+        (ri.screenId || '').toLowerCase() === String(c.id || '').toLowerCase() &&
+        (ri.theme || 'light').toLowerCase() === String(c.theme || 'light').toLowerCase() &&
+        (ri.state || 'default').toLowerCase() === String(c.state || 'default').toLowerCase()
+      ) || refImages.find(ri =>
+        (ri.screenId || '').toLowerCase() === String(c.id || '').toLowerCase() &&
+        (ri.theme || 'light').toLowerCase() === String(c.theme || 'light').toLowerCase()
+      ) || refImages.find(ri => (ri.screenId || '').toLowerCase() === String(c.id || '').toLowerCase()) || null;
+
+      if (matchedRefImg) {
+        imgCmp = await compareScreenshotToReference(actualPath, matchedRefImg, safeName);
+        if (imgCmp) {
+          imagesCompared++;
+          const minStd = Number(thresholds.minLuminanceVariance) || 4.0;
+          const maxDiff = Number(thresholds.maxMeanPixelDiffRatio) || 0.45;
+          const minSim = Number(thresholds.minStructuralSimilarity) || 0.50;
+          if (imgCmp.actualLuminanceStd < minStd) {
+            const msg = `Screenshot for '${c.key}' lacks visual detail / is flat or blank (lumaStd=${imgCmp.actualLuminanceStd} < ${minStd}).`;
+            caseIssues.push(msg);
+            deviations.push({
+              code: 'DEV-BLANK-UI', severity: 'Critical', screen: c.id,
+              viewport: `${c.width}x${c.height}`, theme: c.theme, criterion: 'Approved Visual Fidelity', detail: msg
+            });
+          } else if (Math.abs(imgCmp.actualMeanLuminance - imgCmp.refMeanLuminance) > 125 &&
+              ((imgCmp.refMeanLuminance < 85 && imgCmp.actualMeanLuminance > 195) ||
+               (imgCmp.refMeanLuminance > 195 && imgCmp.actualMeanLuminance < 85))) {
+            const msg = `Theme/surface luminance mismatch vs approved image '${matchedRefImg.assetId}' (refMean=${imgCmp.refMeanLuminance}, actualMean=${imgCmp.actualMeanLuminance}).`;
+            caseIssues.push(msg);
+            deviations.push({
+              code: 'DEV-THEME-MISMATCH', severity: 'High', screen: c.id,
+              viewport: `${c.width}x${c.height}`, theme: c.theme, criterion: 'Theme & Surface Fidelity', detail: msg
+            });
+          } else if (imgCmp.meanPixelDiffRatio > maxDiff && imgCmp.structuralSimilarity < minSim) {
+            const msg = `Rendered screenshot diverges significantly from approved design '${matchedRefImg.assetId}' (diffRatio=${imgCmp.meanPixelDiffRatio} > ${maxDiff}, similarity=${imgCmp.structuralSimilarity} < ${minSim}).`;
+            caseIssues.push(msg);
+            deviations.push({
+              code: 'DEV-IMAGE-MISMATCH', severity: 'High', screen: c.id,
+              viewport: `${c.width}x${c.height}`, theme: c.theme, criterion: 'Approved Image Similarity', detail: msg
+            });
+          }
+        }
+      }
+
       const passed = caseIssues.length === 0 && buf.length >= 250;
 
       if (!passed) overallIssues.push(...caseIssues);
 
       captures.push({
         caseId: c.key,
+        screenId: c.id,
         state: c.state,
         viewport: { width: c.width, height: c.height },
         theme: c.theme,
         actualScreenshotPath: actualFileName,
         actualScreenshotSha256: actualSha,
+        referenceAssetId: matchedRefImg?.assetId || null,
+        referenceImagePath: matchedRefImg?.archiveRelativePath || null,
+        imageComparison: imgCmp,
         geometry: geometryEntries,
         checks: checksObj,
         consoleErrors: caseConsoleErrors,
@@ -720,8 +879,23 @@ async function run() {
         issues: caseIssues
       });
 
+      screenResults.push({
+        screenId: c.id,
+        caseId: c.key,
+        passed,
+        viewport: `${c.width}x${c.height}`,
+        theme: c.theme,
+        state: c.state,
+        actualFile: actualFileName,
+        comparisonFile: imgCmp?.comparisonFileName || null,
+        meanPixelDiffRatio: imgCmp?.meanPixelDiffRatio ?? null,
+        structuralSimilarity: imgCmp?.structuralSimilarity ?? null,
+        issues: caseIssues
+      });
+
       manifest.push({
         caseId: c.key,
+        screenId: c.id,
         state: c.state,
         viewport: `${c.width}x${c.height}`,
         theme: c.theme,
@@ -729,6 +903,10 @@ async function run() {
         sha256: actualSha,
         passed,
         maxGeometryDeltaPx: maxDelta,
+        imagesCompared: imgCmp ? 1 : 0,
+        meanPixelDiffRatio: imgCmp?.meanPixelDiffRatio ?? null,
+        structuralSimilarity: imgCmp?.structuralSimilarity ?? null,
+        comparisonFileName: imgCmp?.comparisonFileName || null,
         consoleErrorCount: caseConsoleErrors.length,
         apiFailureCount: caseApiFailures.length,
         overflowPx: metrics.overflowPx,
@@ -824,16 +1002,36 @@ async function run() {
   const failedCases = cases.length - passedCases;
   const passedOverall = !verifierError && failedCases === 0 && overallIssues.length === 0 && blockingDevs.length === 0;
 
+  const expectedScreensList = Array.isArray(cfg.boundScreens) && cfg.boundScreens.length > 0
+    ? cfg.boundScreens.filter(s => s.required !== false).map(s => s.screenId)
+    : Array.from(new Set(cases.filter(c => c.required !== false).map(c => c.id)));
+  const verifiedScreensSet = new Set(
+    expectedScreensList.filter(sid => {
+      const matches = screenResults.filter(sr => String(sr.screenId || '').toLowerCase() === String(sid).toLowerCase());
+      return matches.length > 0 && matches.every(sr => sr.passed);
+    })
+  );
+
   const resultSummary = {
     verdict: passedOverall ? 'PASS' : 'NEED_FIX',
     totalCases: cases.length,
     passedCases,
     failedCases,
+    screensExpected: expectedScreensList.length,
+    screensVerified: verifiedScreensSet.size,
+    imagesCompared,
+    screenResults,
+    multimodalComparison: {
+      imagesCompared,
+      thresholds,
+      referenceImageCount: refImages.length
+    },
     verifierResult,
     verifierError,
     visualChecks: {
       hasDesignSpec,
       hasReferenceHtml,
+      hasReferenceImages: refImages.length > 0,
       usedExternalVerifier: Boolean(verifier),
       tolerancePx,
       blockingDeviationCount: blockingDevs.length

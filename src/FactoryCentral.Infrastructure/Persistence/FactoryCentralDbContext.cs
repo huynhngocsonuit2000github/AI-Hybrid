@@ -50,6 +50,7 @@ public class FactoryCentralDbContext : DbContext
     public DbSet<QualityGateRun> QualityGateRuns => Set<QualityGateRun>();
     public DbSet<EngineeringFeedbackEntry> EngineeringFeedback => Set<EngineeringFeedbackEntry>();
     public DbSet<ApprovedDesignArtifact> ApprovedDesignArtifacts => Set<ApprovedDesignArtifact>();
+    public DbSet<DesignArtifactAssetEntity> DesignArtifactAssets => Set<DesignArtifactAssetEntity>();
 
     // Requirement Sync & Jira Mapping
     public DbSet<RequirementSourceConfig> RequirementSources => Set<RequirementSourceConfig>();
@@ -511,6 +512,16 @@ public class FactoryCentralDbContext : DbContext
             entity.HasIndex(a => new { a.RequirementId, a.RequirementVersion, a.PayloadHash }).IsUnique();
             entity.HasIndex(a => new { a.ProjectId, a.CreatedAtUtc });
             entity.HasIndex(a => a.TargetId);
+        });
+
+        modelBuilder.Entity<DesignArtifactAssetEntity>(entity =>
+        {
+            entity.ToTable("DesignArtifactAssets");
+            entity.HasKey(a => a.Id);
+            entity.HasIndex(a => a.ArtifactId);
+            entity.HasIndex(a => new { a.ArtifactId, a.ScreenId });
+            entity.HasIndex(a => new { a.RequirementId, a.RequirementVersion, a.PayloadHash });
+            entity.HasIndex(a => a.Sha256);
         });
     }
 }

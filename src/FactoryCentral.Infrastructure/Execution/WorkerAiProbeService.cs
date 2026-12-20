@@ -291,13 +291,26 @@ public sealed class WorkerAiProbeService
                 {
                     var id = match.Groups[1].Value;
                     var inferredEffort = InferEffortFromModelId(id);
-                    items.Add(new(id, match.Groups[2].Value, inferredEffort is null ? [] : [inferredEffort]));
+                    var modelMultimodal = !IsNonMultimodalModelId(id);
+                    items.Add(new(id, match.Groups[2].Value, inferredEffort is null ? [] : [inferredEffort], modelMultimodal));
                 }
             }
         }
 
+        var supportsMultimodal = !IsNonMultimodalModelId(activeModel);
+        var multimodalReason = supportsMultimodal
+            ? "AGY CLI supports multimodal image inspection via --add-dir and read_file."
+            : $"Active model '{activeModel}' does not support multimodal image inspection.";
+
         return new("agy", auth, versionText, null, null, items.DistinctBy(item => item.Id).ToArray(),
-            quotaJson, now, probeError, activeModel, activeEffort);
+            quotaJson, now, probeError, activeModel, activeEffort, supportsMultimodal, multimodalReason);
+    }
+
+    private static bool IsNonMultimodalModelId(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId)) return false;
+        var lower = modelId.ToLowerInvariant();
+        return lower.Contains("text-only") || lower.Contains("non-multimodal") || lower.Contains("no-vision");
     }
 
     private async Task<WorkerAiObservation> ProbeCodexAsync(StoredWorkerRef worker, bool models, DateTimeOffset now, CancellationToken ct)
@@ -388,20 +401,27 @@ public sealed class WorkerAiProbeService
             proc.stdin.flush()
             account = rpc('account/read', {'refreshToken': False}).get('account') or {}
             limits = rpc('account/rateLimits/read').get('rateLimits') or {}
+            exec_help = subprocess.run(['codex', 'exec', '--help'], text=True, capture_output=True)
+            supports_image = (exec_help.returncode == 0 and '--image' in (exec_help.stdout + exec_help.stderr))
             catalog = []
             cursor = None
             for _ in range(8 if sys.argv[1] == 'models' else 0):
                 page = rpc('model/list', {'limit': 50, 'includeHidden': False, **({'cursor':cursor} if cursor else {})})
                 for model in page.get('data', []):
-                    catalog.append(dict(id=model['id'], name=model.get('displayName', model['id']),
-                                        efforts=[e['reasoningEffort'] for e in model.get('supportedReasoningEfforts', [])]))
+                    mid = model['id']
+                    m_mm = supports_image and ('text-only' not in mid.lower()) and ('non-multimodal' not in mid.lower())
+                    catalog.append(dict(id=mid, name=model.get('displayName', mid),
+                                        efforts=[e['reasoningEffort'] for e in model.get('supportedReasoningEfforts', [])],
+                                        supportsMultimodal=m_mm))
                 cursor = page.get('nextCursor')
                 if not cursor: break
             quota = {k: limits[k] for k in ('primary', 'secondary', 'credits') if k in limits}
+            mm_reason = 'Codex CLI supports multimodal -i/--image attachment.' if supports_image else 'Codex CLI lacks --image support.'
             print(json.dumps(dict(provider='codex', authentication='Authenticated' if account.get('type') else 'Unknown',
                                   account=account.get('email'), subscription=account.get('planType'),
                                   version=subprocess.check_output(['codex','--version'], text=True).strip(),
-                                  quota=quota or None, models=catalog)))
+                                  quota=quota or None, models=catalog,
+                                  supportsMultimodal=supports_image, multimodalReason=mm_reason)))
         finally:
             proc.terminate()
         """;

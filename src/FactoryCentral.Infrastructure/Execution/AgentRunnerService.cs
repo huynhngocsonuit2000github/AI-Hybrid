@@ -71,7 +71,7 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
         WorkerAiSelection? aiSelection = null, string? customReadOnlyInstructions = null,
         Func<string, int, CancellationToken, Task<WorkerResult>>? verifyBuildAndTest = null,
         string? initialCorrection = null, bool allowDirtyCheckout = false, int? maxAttempts = null,
-        bool allowNoChangesIfVerified = false)
+        bool allowNoChangesIfVerified = false, string? designArtifactsDir = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(request);
         if (!active.TryAdd(id, stop)) return null;
@@ -133,6 +133,11 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
                 : allowMergeConflict ? ConflictPromptTemplate
                 : PromptTemplate;
             var baseInstructions = provider == "agy" ? basePrompt + "\n\n" + AgyInstructions : basePrompt;
+            if (!string.IsNullOrWhiteSpace(designArtifactsDir))
+            {
+                baseInstructions += $"\n\nAPPROVED MULTIMODAL DESIGN ARTIFACT DIRECTORY (READ-ONLY): {designArtifactsDir}\n" +
+                    "Read manifest.json, reference.html (if present), and inspect EVERY staged approved image (plus actual screenshots in actual/ during PR review or fix) via your multimodal image inspection (`read_file` in AGY / attached `-i` images in Codex) BEFORE implementing changes or rendering a verdict.";
+            }
             if (verification is not null) baseInstructions += "\n\n" + AgentVerification.PythonHealthContract;
             var correction = string.IsNullOrWhiteSpace(initialCorrection)
                 ? ""
@@ -167,7 +172,8 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
                 var budget = Remaining();
                 if (budget == 0) break;
                 var command = Arguments(path, provider, budget.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    aiSelection?.Model ?? "", aiSelection?.Effort ?? "", readOnlyReview ? "--ro-bind" : "--bind") +
+                    aiSelection?.Model ?? "", aiSelection?.Effort ?? "", readOnlyReview ? "--ro-bind" : "--bind",
+                    designArtifactsDir ?? "") +
                     RunScript.ReplaceLineEndings("\n");
                 attempts++;
                 verified = null;
@@ -561,7 +567,7 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
     private const string PromptTemplate = """
         You are a Senior Software Engineer implementing a scoped change cleanly in this prepared checkout.
         MANDATORY PRE-IMPLEMENTATION ANALYSIS (before editing any code):
-        1. Read AGENTS.md if present, the COMPLETE approved requirement, ALL acceptanceCriteria, any designContract / pinnedVisualTarget (design intent, tokens, componentSpecs, routes, referenceHtml), and any priorEngineeringLessons or openFindings in the JSON below.
+        1. Read AGENTS.md if present, the COMPLETE approved requirement, ALL acceptanceCriteria, any designContract / pinnedVisualTarget / staged multimodal design images & referenceHtml, and any priorEngineeringLessons or openFindings in the JSON below. Inspect EVERY attached or staged approved design image directly using multimodal vision/read_file before writing UI code.
         2. Inspect existing source files, architecture, API gateway/proxy routes, authentication interceptors, error handling, and test suites before modifying anything.
         3. Identify impacted modules, API/auth integration risks, edge cases, and responsive UI states, and produce an internal acceptance coverage plan covering every single criterion.
         ENGINEERING & IMPLEMENTATION STANDARDS:
@@ -605,7 +611,7 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
         MANDATORY INDEPENDENT REVIEW RULES:
         1. Verify EVERY acceptance criterion end-to-end against actual changed files in this checkout (not just PR title or build status).
         2. NEVER forget or waive prior review findings: for EVERY unresolved item in priorFindings, inspect the modified code and explicitly verify whether it is RESOLVED_VERIFIED (with concrete file/symbol/test evidence) or STILL_FAILING. Omitting a prior finding automatically keeps it STILL_FAILING and forces NEED_FIX.
-        3. For UI/UX tasks or designContract / pinnedVisualTarget: verify full design target implementation against the project's approved referenceHtml/designSpec/componentSpecs (layout architecture, design tokens, light/dark themes, responsive desktop/tablet/mobile breakpoints, routes, interactive controls, API gateway routes, auth session handling, and Visual QA screenshot evidence)—reject material layout/design deviations or superficial CSS-only edits as NEED_FIX.
+        3. For UI/UX tasks or designContract / pinnedVisualTarget: visually inspect the approved design images/referenceHtml AND actual rendered screenshots (if staged in the design directory or attached) alongside code changes (layout architecture, design tokens, light/dark themes, responsive desktop/tablet/mobile breakpoints, routes, interactive controls, API gateway routes, auth session handling, and Visual QA screenshot comparison)—reject visually incomplete UI, missing screens/states, material layout deviations, or superficial CSS-only edits as NEED_FIX even when build/tests pass.
         4. Check security hygiene (no plaintext secrets, auth checks intact), SOLID/DRY code quality, missing tests, and real API/gateway routing.
         5. Focus on functional/visual/architectural correctness; do not reject purely for read-only shell unavailability when pullRequest.verification.checksPassed is true.
         Before VERDICT, you MUST output a structured JSON block wrapped in <REVIEW_FINDINGS_JSON> and </REVIEW_FINDINGS_JSON>:
@@ -690,7 +696,7 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
 
     private const string RunScript = """
         set -eu
-        path=$1 provider=$2 seconds=$3 model=$4 effort=$5 mount=$6
+        path=$1 provider=$2 seconds=$3 model=$4 effort=$5 mount=$6 design_dir=${7:-}
         blocked() { printf '%s\n' "$1" >&2; exit 78; }
         command -v bwrap >/dev/null && command -v timeout >/dev/null ||
             blocked "Worker needs Bubblewrap and timeout for isolated execution."
@@ -703,6 +709,11 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
             "$mount" "$path" "$path" --tmpfs "$path/.git" --chdir "$path" \
             --setenv HOME "$home" --setenv PATH /usr/local/bin:/usr/bin:/bin \
             --setenv LANG C.UTF-8 --setenv GIT_CONFIG_GLOBAL /dev/null --setenv GIT_CONFIG_NOSYSTEM 1
+        if [ -n "$design_dir" ]; then
+            [ -d "$design_dir" ] && [ ! -L "$design_dir" ] ||
+                blocked "Staged design artifact directory is missing or unsafe."
+            set -- "$@" --ro-bind "$design_dir" "$design_dir"
+        fi
         "$@" /bin/true </dev/null >/dev/null 2>&1 ||
             blocked "Worker does not allow the required Bubblewrap namespaces."
         if [ "$provider" = codex ]; then
@@ -714,6 +725,20 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
             set -- "$@" /usr/bin/env codex --ask-for-approval never exec
             if [ -n "$model" ]; then set -- "$@" --model "$model"; fi
             if [ -n "$effort" ]; then set -- "$@" -c "model_reasoning_effort=\"$effort\""; fi
+            if [ -n "$design_dir" ] && [ -d "$design_dir" ]; then
+                set -- "$@" --add-dir "$design_dir"
+                if [ -f "$design_dir/.fc-attach-images.txt" ]; then
+                    while IFS= read -r img_path || [ -n "$img_path" ]; do
+                        case "$img_path" in
+                            "$design_dir"/*)
+                                if [ -f "$img_path" ] && [ ! -L "$img_path" ]; then
+                                    set -- "$@" -i "$img_path"
+                                fi
+                                ;;
+                        esac
+                    done < "$design_dir/.fc-attach-images.txt"
+                fi
+            fi
             exec timeout --kill-after=5s "${seconds}s" "$@" \
                 --sandbox workspace-write --ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check \
                 -c 'sandbox_workspace_write.network_access=false' -c 'mcp_servers={}' -c 'web_search="disabled"' --json -
@@ -736,6 +761,9 @@ public sealed class AgentRunnerService(ControlCenterStore store, RepositoryGitSe
             set -- "$@" --ro-bind "$oauth" "$oauth" --ro-bind-try "$scope" "$scope"
         fi
         set -- "$@" "$agy"
+        if [ -n "$design_dir" ] && [ -d "$design_dir" ]; then
+            set -- "$@" --add-dir "$design_dir"
+        fi
         if [ -n "$model" ]; then set -- "$@" --model "$model"; fi
         if [ -n "$effort" ]; then set -- "$@" --effort "$effort"; fi
         exec timeout --kill-after=5s "${seconds}s" "$@" --mode accept-edits --disable-slash-commands \

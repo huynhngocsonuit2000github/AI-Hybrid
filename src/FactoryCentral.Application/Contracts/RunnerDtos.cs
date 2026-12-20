@@ -112,7 +112,7 @@ public sealed record WorkerResult(
 
 public sealed record WorkerAiSelection(string Provider, string? Model = null, string? Effort = null);
 public sealed record WorkerAiConfiguration(WorkerAiSelection Selection, string? Account = null, string? Subscription = null);
-public sealed record WorkerAiModel(string Id, string Name, string[] Efforts);
+public sealed record WorkerAiModel(string Id, string Name, string[] Efforts, bool? SupportsMultimodal = null);
 public sealed record WorkerAiObservation(
     string Provider,
     string Authentication,
@@ -124,7 +124,9 @@ public sealed record WorkerAiObservation(
     DateTimeOffset RefreshedAt,
     string? Error,
     string? ActiveModel = null,
-    string? ActiveEffort = null);
+    string? ActiveEffort = null,
+    bool? SupportsMultimodal = null,
+    string? MultimodalReason = null);
 public sealed record WorkerAiState(
     WorkerAiSelection? Selection,
     WorkerAiConfiguration? Configuration,

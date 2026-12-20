@@ -35,6 +35,7 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
     private readonly IRealtimeNotifier _realtime;
     private readonly ActiveTerminalTracker? _terminals;
     private readonly VisualTargetResolver? _visualTargetResolver;
+    private readonly WorkerDesignStagingService? _designStager;
     private readonly IConfiguration _configuration;
     private readonly ILogger<ExecutionOrchestratorService> _logger;
     private readonly IHostApplicationLifetime? _lifetime;
@@ -68,7 +69,8 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
         ILogger<ExecutionOrchestratorService> logger,
         ActiveTerminalTracker? terminals = null,
         IHostApplicationLifetime? lifetime = null,
-        VisualTargetResolver? visualTargetResolver = null)
+        VisualTargetResolver? visualTargetResolver = null,
+        WorkerDesignStagingService? designStager = null)
     {
         _store = store;
         _scheduler = scheduler;
@@ -86,6 +88,7 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
         _terminals = terminals;
         _lifetime = lifetime;
         _visualTargetResolver = visualTargetResolver;
+        _designStager = designStager;
         _jiraSyncWebhookUrl = configuration["Factory:JiraSyncWebhookUrl"] ?? configuration["Runner:JiraSyncWebhookUrl"];
         MaxReviewFixCycles = Math.Clamp(configuration.GetValue("Factory:PrAutomation:MaxReviewFixCycles",
             configuration.GetValue("Factory:MaxReviewFixCycles",
@@ -768,7 +771,22 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
             _store.UpdateExecution(exec.ExecutionId, status: "Coding", stage: "coding",
                 appendLog: $"Starting {exec.Provider} agent on {conn.Name}.");
 
-            var (designContract, visualGuidance, engineeringLessons) = await LoadEnrichedContextAsync(exec.TaskId, issueKey, repository.Config.Id, null, ct);
+            StagedWorkerDesignContext? stagedDesign = null;
+            object? designContract;
+            string? visualGuidance;
+            object[] engineeringLessons;
+            try
+            {
+                (designContract, visualGuidance, engineeringLessons, stagedDesign) =
+                    await LoadEnrichedContextWithStagingAsync(exec, worker, null, isReviewMode: false, repository.Config.Id, ct);
+            }
+            catch (DesignArtifactValidationException daEx)
+            {
+                _store.UpdateExecutionBlockedReason(exec.ExecutionId, daEx.Message);
+                Fail(exec.ExecutionId, daEx.Message, daEx.Message, exec.TaskId, "ai-failed", conn.Name);
+                return;
+            }
+
             var requirements = JsonSerializer.Serialize(new
             {
                 issueKey,
@@ -777,15 +795,26 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
                 acceptanceCriteria = task.Payload.TryGetProperty("acceptanceCriteria", out var ac) ? ac : (JsonElement?)null,
                 designContract,
                 pinnedVisualTarget = visualGuidance,
+                stagedDesignArtifacts = stagedDesign,
                 priorEngineeringLessons = engineeringLessons
             }, FactoryJson.Options);
 
-            var agentRes = await _agents.Run(
-                Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
-                exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, exec.Verification, exec.TaskId,
-                onStage: s => _store.UpdateExecution(exec.ExecutionId, status: s, stage: s.ToLowerInvariant(), appendLog: $"Entered stage: {s}."),
-                aiSelection: aiSelection,
-                verifyBuildAndTest: BuildVerifyCallback(repository, worker, branch));
+            AgentResult? agentRes;
+            try
+            {
+                agentRes = await _agents.Run(
+                    Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
+                    exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, exec.Verification, exec.TaskId,
+                    onStage: s => _store.UpdateExecution(exec.ExecutionId, status: s, stage: s.ToLowerInvariant(), appendLog: $"Entered stage: {s}."),
+                    aiSelection: aiSelection,
+                    verifyBuildAndTest: BuildVerifyCallback(repository, worker, branch),
+                    designArtifactsDir: stagedDesign?.RemoteDir);
+            }
+            finally
+            {
+                if (_designStager is not null && stagedDesign is not null)
+                    await _designStager.CleanupAsync(worker, stagedDesign.RemoteDir);
+            }
 
             if (agentRes is null) { Fail(exec.ExecutionId, "Agent run could not start.", "Agent failed to start."); return; }
             await RecordAgentUsageAsync(exec, agentRes, ct);
@@ -990,9 +1019,25 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
         _store.UpdateExecution(exec.ExecutionId, status: "Coding", stage: "reviewing", checkoutPath: checkoutPath,
             preparationCorrelationId: prepCorrId, appendLog: $"Running {exec.Provider} AI review on {conn.Name}.");
 
-        var (revDesignContract, revVisualGuidance, revLessons) = await LoadEnrichedContextAsync(exec.TaskId, issueKey, repository.Config.Id, null, ct);
-        var priorFindings = _store.ListReviewFindings(exec.TaskId, onlyUnresolved: false);
         var latestVisualQa = _store.GetLatestVisualQaRun(exec.TaskId, exec.ExpectedHeadSha);
+        StagedWorkerDesignContext? stagedReviewDesign = null;
+        object? revDesignContract;
+        string? revVisualGuidance;
+        object[] revLessons;
+        try
+        {
+            (revDesignContract, revVisualGuidance, revLessons, stagedReviewDesign) =
+                await LoadEnrichedContextWithStagingAsync(exec, worker, latestVisualQa?.ArtifactDir, isReviewMode: true, repository.Config.Id, ct);
+        }
+        catch (DesignArtifactValidationException daEx)
+        {
+            _store.UpdateExecutionBlockedReason(exec.ExecutionId, daEx.Message);
+            Fail(exec.ExecutionId, daEx.Message, daEx.Message);
+            _store.UpdatePrReviewStatus(exec.ExecutionId, "Failed", reviewComment: daEx.Message);
+            return;
+        }
+
+        var priorFindings = _store.ListReviewFindings(exec.TaskId, onlyUnresolved: false);
         var reviewRound = Math.Max(1, _store.CountReviewRounds(exec.TaskId));
         var devWorkerId = _store.GetDeveloperWorkerIdForTask(exec.TaskId);
 
@@ -1004,6 +1049,7 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
             reviewRound,
             designContract = revDesignContract,
             pinnedVisualTarget = revVisualGuidance,
+            stagedDesignArtifacts = stagedReviewDesign,
             priorEngineeringLessons = revLessons,
             priorFindings = priorFindings.Select(f => new
             {
@@ -1029,7 +1075,9 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
                 latestVisualQa.HeadSha,
                 latestVisualQa.IsStale,
                 latestVisualQa.Summary,
-                latestVisualQa.FailureReasonsJson
+                latestVisualQa.FailureReasonsJson,
+                latestVisualQa.ScreenResultsJson,
+                latestVisualQa.MultimodalComparisonJson
             },
             pullRequest = new
             {
@@ -1044,8 +1092,18 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
 
         var aiSelection = string.IsNullOrWhiteSpace(exec.AiSelectionJson) ? null
             : JsonSerializer.Deserialize<WorkerAiSelection>(exec.AiSelectionJson, FactoryJson.Options);
-        var agentRes = await _agents.Run(Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
-            exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, null, exec.TaskId, readOnlyReview: true, aiSelection: aiSelection);
+        AgentResult? agentRes;
+        try
+        {
+            agentRes = await _agents.Run(Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
+                exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, null, exec.TaskId, readOnlyReview: true,
+                aiSelection: aiSelection, designArtifactsDir: stagedReviewDesign?.RemoteDir);
+        }
+        finally
+        {
+            if (_designStager is not null && stagedReviewDesign is not null)
+                await _designStager.CleanupAsync(worker, stagedReviewDesign.RemoteDir);
+        }
 
         if (agentRes is null) { Fail(exec.ExecutionId, "Review agent run could not start.", "Agent failed to start."); _store.UpdatePrReviewStatus(exec.ExecutionId, "Failed"); return; }
         await RecordAgentUsageAsync(exec, agentRes, ct);
@@ -1201,9 +1259,24 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
         _store.UpdateExecution(exec.ExecutionId, status: "Coding", stage: "fixing_review", checkoutPath: checkoutPath,
             preparationCorrelationId: prepCorrId, appendLog: $"Running {exec.Provider} agent on {conn.Name} to address review feedback.");
 
-        var (fixDesignContract, fixVisualGuidance, fixLessons) = await LoadEnrichedContextAsync(exec.TaskId, issueKey, repository.Config.Id, null, ct);
-        var openFindingsForFix = _store.ListReviewFindings(exec.TaskId, onlyUnresolved: true);
         var failedVqa = _store.GetLatestVisualQaRun(exec.TaskId);
+        StagedWorkerDesignContext? stagedFixDesign = null;
+        object? fixDesignContract;
+        string? fixVisualGuidance;
+        object[] fixLessons;
+        try
+        {
+            (fixDesignContract, fixVisualGuidance, fixLessons, stagedFixDesign) =
+                await LoadEnrichedContextWithStagingAsync(exec, worker, failedVqa?.ArtifactDir, isReviewMode: true, repository.Config.Id, ct);
+        }
+        catch (DesignArtifactValidationException daEx)
+        {
+            _store.UpdateExecutionBlockedReason(exec.ExecutionId, daEx.Message);
+            Fail(exec.ExecutionId, daEx.Message, daEx.Message, exec.TaskId, "ai-failed", conn.Name);
+            _store.UpdateReviewFixStatus(exec.ExecutionId, "Failed");
+            return;
+        }
+        var openFindingsForFix = _store.ListReviewFindings(exec.TaskId, onlyUnresolved: true);
 
         var requirements = JsonSerializer.Serialize(new
         {
@@ -1212,6 +1285,7 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
             acceptanceCriteria = task.Payload.TryGetProperty("acceptanceCriteria", out var ac) ? ac : (JsonElement?)null,
             designContract = fixDesignContract,
             pinnedVisualTarget = fixVisualGuidance,
+            stagedDesignArtifacts = stagedFixDesign,
             priorEngineeringLessons = fixLessons,
             openFindings = openFindingsForFix.Select(f => new
             {
@@ -1234,6 +1308,8 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
                 failedVqa.Summary,
                 failedVqa.FailureReasonsJson,
                 failedVqa.DeviationsJson,
+                failedVqa.ScreenResultsJson,
+                failedVqa.MultimodalComparisonJson,
                 failedVqa.ConsoleErrorsJson,
                 failedVqa.ApiFailuresJson
             } : null,
@@ -1244,12 +1320,22 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
 
         var aiSelection = string.IsNullOrWhiteSpace(exec.AiSelectionJson) ? null
             : JsonSerializer.Deserialize<WorkerAiSelection>(exec.AiSelectionJson, FactoryJson.Options);
-        var agentRes = await _agents.Run(Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
-            exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, exec.Verification, exec.TaskId,
-            onStage: s => _store.UpdateExecution(exec.ExecutionId, status: s, stage: s.ToLowerInvariant(), appendLog: $"Entered stage: {s}."),
-            aiSelection: aiSelection,
-            verifyBuildAndTest: BuildVerifyCallback(repository, worker, branch),
-            allowNoChangesIfVerified: true);
+        AgentResult? agentRes;
+        try
+        {
+            agentRes = await _agents.Run(Guid.NewGuid(), exec.Provider, worker, repository, branch, requirements,
+                exec.TimeoutSeconds, ct, checkoutPath, issueKey, prepCorrId, exec.Verification, exec.TaskId,
+                onStage: s => _store.UpdateExecution(exec.ExecutionId, status: s, stage: s.ToLowerInvariant(), appendLog: $"Entered stage: {s}."),
+                aiSelection: aiSelection,
+                verifyBuildAndTest: BuildVerifyCallback(repository, worker, branch),
+                allowNoChangesIfVerified: true,
+                designArtifactsDir: stagedFixDesign?.RemoteDir);
+        }
+        finally
+        {
+            if (_designStager is not null && stagedFixDesign is not null)
+                await _designStager.CleanupAsync(worker, stagedFixDesign.RemoteDir);
+        }
 
         if (agentRes is null) { Fail(exec.ExecutionId, "Fix agent run could not start.", "Agent failed to start."); _store.UpdateReviewFixStatus(exec.ExecutionId, "Failed"); return; }
         await RecordAgentUsageAsync(exec, agentRes, ct);
@@ -1743,55 +1829,119 @@ public sealed partial class ExecutionOrchestratorService : BackgroundService
             exec.ExecutionType, prNumber, prUrl, remoteCommitSha, commitSha, summaryJson, source);
     }
 
-    private async Task<(object? DesignContract, string? VisualGuidance, object[] EngineeringLessons)> LoadEnrichedContextAsync(
-        string taskId, string issueKey, Guid repositoryId, string? knowledgeProjectId, CancellationToken ct)
+    private async Task<(object? DesignContract, string? VisualGuidance, object[] EngineeringLessons, StagedWorkerDesignContext? Staged)>
+        LoadEnrichedContextWithStagingAsync(
+            TaskExecution exec,
+            StoredWorkerRef worker,
+            string? actualScreenshotDir,
+            bool isReviewMode,
+            Guid repositoryId,
+            CancellationToken ct)
     {
         object? designContract = null;
         string? visualGuidance = null;
+        StagedWorkerDesignContext? staged = null;
+
         if (_visualTargetResolver is not null)
         {
-            try
+            ResolvedVisualTarget? target = await _visualTargetResolver.ResolveForTaskAsync(exec.TaskId, exec.IssueKey, null, ct);
+            if (target is not null)
             {
-                var target = await _visualTargetResolver.ResolveForTaskAsync(taskId, issueKey, null, ct);
-                if (target is not null)
+                if (!string.IsNullOrWhiteSpace(target.ResolutionError))
                 {
-                    visualGuidance = target.PromptGuidance;
-                    var refHtml = target.ReferenceBytes.Length > 0
-                        ? System.Text.Encoding.UTF8.GetString(target.ReferenceBytes)
-                        : null;
-                    var specJsonStr = target.SpecBytes.Length > 0
-                        ? System.Text.Encoding.UTF8.GetString(target.SpecBytes)
-                        : null;
-                    designContract = new
-                    {
-                        target.DesignArtifactId,
-                        target.ArtifactSource,
-                        target.TargetId,
-                        target.RequirementId,
-                        target.RequirementVersion,
-                        target.PayloadHash,
-                        target.SpecSha256,
-                        target.ReferenceSha256,
-                        target.TolerancePx,
-                        target.Checks,
-                        target.CoreRegions,
-                        designIntent = TryParseJsonElement(target.DesignIntentJson),
-                        componentSpecs = TryParseJsonElement(target.ComponentSpecsJson),
-                        designSpec = TryParseJsonElement(specJsonStr),
-                        referenceHtml = refHtml is { Length: > 16000 } ? refHtml[..16000] : refHtml
-                    };
+                    throw new DesignArtifactValidationException(
+                        target.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid,
+                        target.ResolutionError);
                 }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogDebug(ex, "Could not resolve visual target guidance for {IssueKey}", issueKey);
+
+                var needsMultimodal = target.RequireMultimodalInspection || (target.BoundAssets?.Any(a => a.IsRasterImage) == true);
+                if (needsMultimodal && exec.WorkerId is { } wid)
+                {
+                    await using var db = await _dbFactory.CreateDbContextAsync(ct);
+                    var pool = await db.WorkerPool.AsNoTracking().FirstOrDefaultAsync(p => p.WorkerId == wid, ct);
+                    var managed = await db.Workers.AsNoTracking().FirstOrDefaultAsync(w => w.Id == wid && !w.IsDeleted, ct);
+                    if (pool is not null)
+                    {
+                        var aiState = _store.GetWorkerAi(wid);
+                        var (mmOk, mmReason) = SmartScheduler.AssessMultimodalCapability(pool, managed, aiState);
+                        if (!mmOk)
+                            throw new DesignArtifactValidationException(DesignArtifactErrorCodes.MultimodalRequired, mmReason);
+                    }
+                }
+
+                if (_designStager is not null)
+                {
+                    staged = await _designStager.StageAsync(worker, exec.ExecutionId, target, actualScreenshotDir, isReviewMode, ct);
+                    if (staged is not null)
+                    {
+                        _store.UpdateExecution(exec.ExecutionId,
+                            appendLog: $"Staged verified design workspace '{staged.RemoteDir}' ({staged.ApprovedImagePaths.Length} approved images, {staged.ActualScreenshotPaths.Length} actual screenshots).");
+                    }
+                }
+
+                visualGuidance = staged is not null
+                    ? $"{target.PromptGuidance}\n\n{staged.MultimodalGuidanceBlock}"
+                    : target.PromptGuidance;
+
+                var isHtmlRef = target.Manifest?.ReferenceHtml is not null ||
+                                target.ReferencePath.EndsWith(".html", StringComparison.OrdinalIgnoreCase);
+                var refHtml = isHtmlRef && target.ReferenceBytes.Length > 0
+                    ? System.Text.Encoding.UTF8.GetString(target.ReferenceBytes)
+                    : null;
+                var specJsonStr = target.SpecBytes.Length > 0
+                    ? System.Text.Encoding.UTF8.GetString(target.SpecBytes)
+                    : null;
+                designContract = new
+                {
+                    target.DesignArtifactId,
+                    target.DesignVersion,
+                    target.ArtifactSource,
+                    target.ArtifactBundleSha256,
+                    target.TargetId,
+                    target.RequirementId,
+                    target.RequirementVersion,
+                    target.PayloadHash,
+                    target.SpecSha256,
+                    target.ReferenceSha256,
+                    target.TolerancePx,
+                    target.Checks,
+                    target.CoreRegions,
+                    boundScreens = target.BoundScreens?.Select(s => new
+                    {
+                        s.ScreenId,
+                        s.Name,
+                        s.Route,
+                        s.Required,
+                        s.Description,
+                        interactionSpecs = s.SafeInteractionSpecs,
+                        acceptanceCriteria = s.SafeAcceptanceCriteria
+                    }),
+                    boundAssets = target.BoundAssets?.Select(a => new
+                    {
+                        a.AssetId,
+                        a.Role,
+                        a.Viewport,
+                        a.Width,
+                        a.Height,
+                        a.Theme,
+                        a.State,
+                        a.MediaType,
+                        a.Sha256,
+                        stagedPath = staged is null ? a.LocalRelativePath : $"{staged.RemoteDir}/{a.LocalRelativePath}",
+                        a.ImmutableBlobUrl
+                    }),
+                    designIntent = TryParseJsonElement(target.DesignIntentJson),
+                    componentSpecs = TryParseJsonElement(target.ComponentSpecsJson),
+                    designSpec = TryParseJsonElement(specJsonStr),
+                    referenceHtml = refHtml is { Length: > 16000 } ? refHtml[..16000] : refHtml
+                };
             }
         }
 
-        var lessons = _store.ListEngineeringFeedback(repositoryId, issueKey, limit: 10)
+        var lessons = _store.ListEngineeringFeedback(repositoryId, exec.IssueKey, limit: 10)
             .Select(f => (object)new { f.Category, f.Severity, f.Summary, f.GuidanceForNextAttempt, f.RecurrenceCount })
             .ToArray();
-        return (designContract, visualGuidance, lessons);
+        return (designContract, visualGuidance, lessons, staged);
     }
 
     private static JsonElement? TryParseJsonElement(string? rawJson)

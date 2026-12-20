@@ -53,36 +53,85 @@ public sealed record ResolvedVisualTarget(
     string? DesignArtifactId = null,
     string ArtifactSource = DesignArtifactSources.GeneratedFromIntent,
     string? DesignIntentJson = null,
-    string? ComponentSpecsJson = null);
+    string? ComponentSpecsJson = null,
+    DesignArtifactManifest? Manifest = null,
+    List<DesignScreenDefinition>? BoundScreens = null,
+    List<DesignScreenAsset>? BoundAssets = null,
+    string? ArtifactBundleSha256 = null,
+    string? DesignVersion = null,
+    bool RequireMultimodalInspection = false,
+    string? ErrorCode = null);
 
 public interface IKnowledgeArtifactFetcher
 {
     Task<(bool Found, byte[]? Bytes, string? Error)> FetchRawBytesAsync(
         string owner, string repo, string path, string commitOrBranch, string? token, CancellationToken ct);
+
+    Task<(bool IsSymlink, string? Error)> CheckIsSymlinkAsync(
+        string owner, string repo, string path, string commitOrBranch, string? token, CancellationToken ct) =>
+        Task.FromResult((false, (string?)null));
 }
 
 public sealed class GitHubKnowledgeArtifactFetcher(
     GitHubClientService github,
     IConfiguration config) : IKnowledgeArtifactFetcher
 {
+    public async Task<(bool IsSymlink, string? Error)> CheckIsSymlinkAsync(
+        string owner, string repo, string path, string commitOrBranch, string? token, CancellationToken ct)
+    {
+        if (!DesignArtifactSecurityValidator.ValidateRelativeRepoPath(path, out var norm, out var errCode, out var errMsg))
+            return (false, $"[{errCode}] {errMsg}");
+
+        var localMirror = config["Factory:KnowledgeMirrorPath"];
+        if (!string.IsNullOrWhiteSpace(localMirror))
+        {
+            if (DesignArtifactSecurityValidator.ValidateStagingContainment(localMirror, norm, out var full) && File.Exists(full))
+            {
+                var info = new FileInfo(full);
+                if (info.LinkTarget is not null)
+                    return (true, $"Symlink forbidden at local mirror path '{norm}'.");
+            }
+        }
+
+        var (ok, entries, _, _) = await github.GetTreeRecursiveAsync(owner, repo, commitOrBranch, token, ct);
+        if (ok && entries.Length > 0)
+        {
+            var match = entries.FirstOrDefault(e => string.Equals(e.Path, norm, StringComparison.Ordinal));
+            if (match is not null &&
+                (string.Equals(match.Mode, "120000", StringComparison.Ordinal) ||
+                 string.Equals(match.Type, "symlink", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(match.Type, "commit", StringComparison.OrdinalIgnoreCase)))
+            {
+                return (true, $"Symlink or submodule forbidden at '{norm}' (mode={match.Mode}, type={match.Type}).");
+            }
+        }
+
+        return (false, null);
+    }
+
     public async Task<(bool Found, byte[]? Bytes, string? Error)> FetchRawBytesAsync(
         string owner, string repo, string path, string commitOrBranch, string? token, CancellationToken ct)
     {
-        var (ok, bytes, _, err) = await github.GetRawFileBytesAsync(owner, repo, path, commitOrBranch, token, ct);
+        if (!DesignArtifactSecurityValidator.ValidateRelativeRepoPath(path, out var norm, out var errCode, out var errMsg))
+            return (false, null, $"[{errCode}] {errMsg}");
+
+        var (ok, bytes, _, err) = await github.GetRawFileBytesAsync(owner, repo, norm, commitOrBranch, token, ct);
         if (ok && bytes is { Length: > 0 })
             return (true, bytes, null);
 
         var localMirror = config["Factory:KnowledgeMirrorPath"];
         if (!string.IsNullOrWhiteSpace(localMirror))
         {
-            var rel = path.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-            var full = Path.GetFullPath(Path.Combine(localMirror, rel));
-            var root = Path.GetFullPath(localMirror);
-            if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
+            if (DesignArtifactSecurityValidator.ValidateStagingContainment(localMirror, norm, out var full) && File.Exists(full))
+            {
+                var info = new FileInfo(full);
+                if (info.LinkTarget is not null)
+                    return (false, null, $"[{DesignArtifactErrorCodes.SymlinkForbidden}] Symlink forbidden at '{norm}'.");
                 return (true, await File.ReadAllBytesAsync(full, ct), null);
+            }
         }
 
-        return (false, null, err ?? $"Unable to fetch '{path}' at ref '{commitOrBranch}' from {owner}/{repo}.");
+        return (false, null, err ?? $"Unable to fetch '{norm}' at ref '{commitOrBranch}' from {owner}/{repo}.");
     }
 }
 
@@ -97,6 +146,7 @@ public sealed partial class VisualTargetResolver
 
     private readonly IDbContextFactory<FactoryCentralDbContext> _dbFactory;
     private readonly FactoryVaultRegistry _vaults;
+    private readonly IConfiguration _config;
     private readonly IKnowledgeArtifactFetcher _fetcher;
     private readonly ControlCenterStore? _store;
 
@@ -110,6 +160,7 @@ public sealed partial class VisualTargetResolver
     {
         _dbFactory = dbFactory;
         _vaults = vaults;
+        _config = config;
         _fetcher = customFetcher ?? new GitHubKnowledgeArtifactFetcher(github, config);
         _store = store;
     }
@@ -173,7 +224,15 @@ public sealed partial class VisualTargetResolver
             }
         }
 
-        // Collect all marker candidates from task payload & approved requirement payload
+        // Collect universal design directives from task payload & approved requirement payload
+        var hasDirectives = HasAnyDesignDirective(jiraTask?.PayloadJson) ||
+                            (req is not null && HasAnyDesignDirective(req.PayloadJson));
+        if (hasDirectives)
+        {
+            return await ResolveUniversalWithDirectivesAsync(db, jiraTask, ticketLink, req, changedFiles, ct);
+        }
+
+        // Fallback for requirements/tasks with no explicit external design directives
         VisualTargetMarker? marker = null;
         if (jiraTask is not null && TryExtractMarker(jiraTask.PayloadJson, out var mTask))
             marker = mTask;
@@ -209,7 +268,7 @@ public sealed partial class VisualTargetResolver
             {
                 if (!persisted.IsUiProject && !hasUiFiles)
                     return null;
-                return BuildTargetFromArtifact(persisted, extractedIntent);
+                return await BuildTargetFromArtifactWithBlobsAsync(db, persisted, extractedIntent, ticketLink?.TaskId, jiraTask, ct);
             }
 
             if (!extractedIntent.IsUiProject && !hasUiFiles)
@@ -221,7 +280,7 @@ public sealed partial class VisualTargetResolver
 
             var bundle = DesignReferenceGenerator.Generate(uiIntent, req?.KnowledgeCommit);
             var saved = await PersistImmutableArtifactAsync(bundle.Entity, ct);
-            return BuildTargetFromArtifact(saved, uiIntent);
+            return await BuildTargetFromArtifactWithBlobsAsync(db, saved, uiIntent, ticketLink?.TaskId, jiraTask, ct);
         }
 
         // Fail-closed resolution for pinned VISUAL_QA_REQUIRED target
@@ -333,27 +392,14 @@ public sealed partial class VisualTargetResolver
         IncomingRequirement req,
         CancellationToken ct = default)
     {
-        await using var db = await _dbFactory.CreateDbContextAsync(ct);
-        var existing = await db.ApprovedDesignArtifacts.AsNoTracking()
-            .FirstOrDefaultAsync(a => a.RequirementId == req.RequirementId &&
-                                      a.RequirementVersion == req.Version &&
-                                      a.PayloadHash == req.PayloadHash, ct);
-        if (existing is not null)
-            return existing;
+        var result = await ValidateAndImportForRequirementAsync(req, configuredKnowledgeRepoUrl: null, token: null, ct: ct);
+        if (!result.Success)
+            throw new DesignArtifactValidationException(
+                result.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid,
+                result.ErrorMessage ?? "Design artifact validation failed.");
 
-        if (TryExtractMarker(req.PayloadJson, out _))
-        {
-            var resolved = await ResolveForTaskAsync(req.RequirementId, req.RequirementId, null, ct);
-            if (resolved is not null && string.IsNullOrWhiteSpace(resolved.ResolutionError))
-            {
-                var createdPinned = await db.ApprovedDesignArtifacts.AsNoTracking()
-                    .FirstOrDefaultAsync(a => a.RequirementId == req.RequirementId &&
-                                              a.RequirementVersion == req.Version &&
-                                              a.PayloadHash == req.PayloadHash, ct);
-                if (createdPinned is not null)
-                    return createdPinned;
-            }
-        }
+        if (result.Artifact is not null)
+            return result.Artifact;
 
         var intent = DesignIntentExtractor.Extract(
             req.ProjectId, req.RequirementId, req.Version, req.PayloadHash, req.PayloadJson);

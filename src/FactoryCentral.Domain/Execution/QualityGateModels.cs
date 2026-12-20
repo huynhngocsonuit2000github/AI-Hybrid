@@ -127,8 +127,14 @@ public class VisualQaRun
     public string? ApiFailuresJson { get; set; }
     public string? DesignArtifactId { get; set; }
     public string? DesignArtifactSource { get; set; }
+    public string? DesignArtifactHash { get; set; }
     public string? VisualChecksJson { get; set; }
     public string? DeviationsJson { get; set; }
+    public string? ScreenResultsJson { get; set; }
+    public string? MultimodalComparisonJson { get; set; }
+    public int ScreensExpected { get; set; }
+    public int ScreensVerified { get; set; }
+    public int ImagesCompared { get; set; }
     public bool IsStale { get; set; }
     public string? StaleReason { get; set; }
     public string CreatedAtUtc { get; set; } = string.Empty;
@@ -221,5 +227,16 @@ public class ApprovedDesignArtifact
     public string KnowledgeCommit { get; set; } = string.Empty;
     public string SpecPath { get; set; } = string.Empty;
     public string ReferencePath { get; set; } = string.Empty;
+    public string? DesignVersion { get; set; }
+    public string? ManifestPath { get; set; }
+    public string? ManifestSha256 { get; set; }
+    public string? ArtifactBundleSha256 { get; set; }
+    public string? ManifestJson { get; set; }
+    public string? TaskBindingsJson { get; set; }
+    public int AssetCount { get; set; }
+    public long TotalAssetBytes { get; set; }
+    public bool HasImageAssets { get; set; }
+    public bool HasHtmlPrototype { get; set; }
+    public string? LocalCacheRelativeDir { get; set; }
     public string CreatedAtUtc { get; set; } = string.Empty;
 }

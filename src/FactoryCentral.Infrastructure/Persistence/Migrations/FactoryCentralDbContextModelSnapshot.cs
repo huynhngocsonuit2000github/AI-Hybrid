@@ -796,9 +796,15 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ArtifactBundleSha256")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("ArtifactSource")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<int>("AssetCount")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("BrandName")
                         .IsRequired()
@@ -824,11 +830,32 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DesignVersion")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("HasHtmlPrototype")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("HasImageAssets")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("IsUiProject")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("KnowledgeCommit")
                         .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LocalCacheRelativeDir")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ManifestJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ManifestPath")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ManifestSha256")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("PayloadHash")
@@ -874,6 +901,12 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("TaskBindingsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("TotalAssetBytes")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("UiFrameworkHint")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -888,6 +921,106 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("ApprovedDesignArtifacts", (string)null);
+                });
+
+            modelBuilder.Entity("FactoryCentral.Domain.Execution.DesignArtifactAssetEntity", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ArtifactId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AssetId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Caption")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("CreatedAt")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DesignVersion")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("Height")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ImmutableBlobUrl")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("KnowledgeCommit")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LocalRelativePath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("MediaType")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RepoPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RequirementId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("RequirementVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ScreenId")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Sha256")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("SizeBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Theme")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Viewport")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("Width")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ArtifactId");
+
+                    b.HasIndex("Sha256");
+
+                    b.HasIndex("ArtifactId", "ScreenId");
+
+                    b.HasIndex("RequirementId", "RequirementVersion", "PayloadHash");
+
+                    b.ToTable("DesignArtifactAssets", (string)null);
                 });
 
             modelBuilder.Entity("FactoryCentral.Domain.Execution.EngineeringFeedbackEntry", b =>
@@ -1995,6 +2128,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("DesignArtifactHash")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("DesignArtifactId")
                         .HasColumnType("TEXT");
 
@@ -2022,6 +2158,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("ImagesCompared")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("IndependentReview")
                         .HasColumnType("INTEGER");
 
@@ -2034,6 +2173,9 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
 
                     b.Property<string>("KnowledgeCommit")
                         .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("MultimodalComparisonJson")
                         .HasColumnType("TEXT");
 
                     b.Property<int>("PassedCases")
@@ -2063,6 +2205,15 @@ namespace FactoryCentral.Infrastructure.Persistence.Migrations
                     b.Property<string>("ReviewerId")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<string>("ScreenResultsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ScreensExpected")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("ScreensVerified")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("ScreenshotManifestJson")
                         .IsRequired()

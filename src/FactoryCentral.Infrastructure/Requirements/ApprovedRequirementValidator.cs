@@ -175,6 +175,7 @@ public static partial class ApprovedRequirementValidator
                 allowedTopKeys.Add("executionEligible");
                 allowedTopKeys.Add("sourceBranch");
                 allowedTopKeys.Add("designIntent");
+                allowedTopKeys.Add("designArtifacts");
             }
             var seenTopKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var prop in root.EnumerateObject())

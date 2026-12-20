@@ -297,20 +297,131 @@ public sealed class VisualQaService
         Directory.CreateDirectory(pinnedDir);
         Directory.CreateDirectory(artifactDir);
 
-        var hasDesignArtifacts = target.SpecBytes.Length > 0 && target.ReferenceBytes.Length > 0;
-        var hasExternalVerifier = hasDesignArtifacts && target.VerifierScriptBytes is { Length: > 0 };
+        var hasSpec = target.SpecBytes.Length > 0;
+        var hasHtmlRef = target.ReferenceBytes.Length > 0 &&
+                         (target.Manifest?.ReferenceHtml is not null ||
+                          target.ReferencePath.EndsWith(".html", StringComparison.OrdinalIgnoreCase));
+        var hasRasterRefOnTarget = target.ReferenceBytes.Length > 0 &&
+                                   !hasHtmlRef &&
+                                   (target.ReferencePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+                                    target.ReferencePath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                                    target.ReferencePath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                                    target.ReferencePath.EndsWith(".webp", StringComparison.OrdinalIgnoreCase));
+        var hasDesignArtifacts = hasSpec || hasHtmlRef || hasRasterRefOnTarget || (target.BoundAssets?.Count > 0);
+        var hasExternalVerifier = hasSpec && hasHtmlRef && target.VerifierScriptBytes is { Length: > 0 };
+        var manifestPath = Path.Combine(pinnedDir, "manifest.json");
         var specPath = Path.Combine(pinnedDir, "spec.json");
-        var refPath = Path.Combine(pinnedDir, Path.GetFileName(target.ReferencePath is { Length: > 0 } ? target.ReferencePath : "reference.html"));
+        var refPath = Path.Combine(pinnedDir, "reference.html");
         var verifierPath = Path.Combine(pinnedDir, "visual-qa.cjs");
 
-        if (hasDesignArtifacts)
+        if (target.Manifest is not null)
+        {
+            await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(target.Manifest, FactoryJson.Options), ct);
+        }
+        if (hasSpec)
         {
             await File.WriteAllBytesAsync(specPath, target.SpecBytes, ct);
+        }
+        if (hasHtmlRef)
+        {
             await File.WriteAllBytesAsync(refPath, target.ReferenceBytes, ct);
         }
         if (hasExternalVerifier)
         {
             await File.WriteAllBytesAsync(verifierPath, target.VerifierScriptBytes!, ct);
+        }
+
+        // Stage approved reference images for deterministic screenshot comparison + archival
+        var refImagesConfig = new List<object>();
+        var refArchiveDir = Path.Combine(artifactDir, "references");
+        var refPinnedDir = Path.Combine(pinnedDir, "references");
+        var assetList = target.BoundAssets?.Where(a => a.IsRasterImage).ToList() ?? [];
+        var boundScreens = target.BoundScreens ?? [];
+        var routeByScreenId = boundScreens.ToDictionary(s => s.ScreenId, s => s.Route ?? "/", StringComparer.OrdinalIgnoreCase);
+        var screenByAssetPath = boundScreens
+            .SelectMany(s => s.SafeAssets.Select(a => (Screen: s, Asset: a)))
+            .ToDictionary(x => $"{x.Asset.AssetId}|{x.Asset.Sha256}", x => x.Screen, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var asset in assetList)
+        {
+            var imgBytes = DesignArtifactBlobStore.TryReadVerifiedBlob(_config, asset.Sha256, out var blobErr);
+            if (imgBytes is null && blobErr is null &&
+                target.ReferenceBytes.Length > 0 &&
+                string.Equals(asset.Sha256, target.ReferenceSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                imgBytes = target.ReferenceBytes;
+            }
+            if (imgBytes is null)
+            {
+                throw new DesignArtifactValidationException(
+                    blobErr is not null ? DesignArtifactErrorCodes.HashMismatch : DesignArtifactErrorCodes.AssetMissing,
+                    blobErr ?? $"Missing verified reference image blob for '{asset.Path}' (sha256={asset.Sha256}).");
+            }
+
+            screenByAssetPath.TryGetValue($"{asset.AssetId}|{asset.Sha256}", out var scrDef);
+            var screenId = scrDef?.ScreenId ?? "primary";
+            var ext = Path.GetExtension(asset.Path).ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(ext)) ext = ".png";
+
+            var safeScreen = SanitizePathSegment(screenId);
+            var safeAsset = SanitizePathSegment(asset.AssetId);
+            var pinnedImgDir = Path.Combine(refPinnedDir, safeScreen);
+            var archiveImgDir = Path.Combine(refArchiveDir, safeScreen);
+            Directory.CreateDirectory(pinnedImgDir);
+            Directory.CreateDirectory(archiveImgDir);
+
+            var pinnedImgPath = Path.Combine(pinnedImgDir, safeAsset + ext);
+            var archiveImgPath = Path.Combine(archiveImgDir, safeAsset + ext);
+            await File.WriteAllBytesAsync(pinnedImgPath, imgBytes, ct);
+            await File.WriteAllBytesAsync(archiveImgPath, imgBytes, ct);
+
+            refImagesConfig.Add(new
+            {
+                screenId,
+                route = scrDef?.Route ?? routeByScreenId.GetValueOrDefault(screenId, "/"),
+                assetId = asset.AssetId,
+                role = asset.Role,
+                viewport = asset.Viewport,
+                width = asset.Width ?? 1440,
+                height = asset.Height ?? 900,
+                theme = asset.Theme,
+                state = asset.State,
+                sha256 = asset.Sha256,
+                mediaType = asset.MediaType,
+                required = scrDef?.Required ?? true,
+                localPath = pinnedImgPath,
+                archiveRelativePath = $"references/{safeScreen}/{safeAsset}{ext}"
+            });
+        }
+
+        if (refImagesConfig.Count == 0 && hasRasterRefOnTarget)
+        {
+            var ext = Path.GetExtension(target.ReferencePath).ToLowerInvariant();
+            var pinnedImgDir = Path.Combine(refPinnedDir, "primary");
+            var archiveImgDir = Path.Combine(refArchiveDir, "primary");
+            Directory.CreateDirectory(pinnedImgDir);
+            Directory.CreateDirectory(archiveImgDir);
+            var pinnedImgPath = Path.Combine(pinnedImgDir, "reference" + ext);
+            var archiveImgPath = Path.Combine(archiveImgDir, "reference" + ext);
+            await File.WriteAllBytesAsync(pinnedImgPath, target.ReferenceBytes, ct);
+            await File.WriteAllBytesAsync(archiveImgPath, target.ReferenceBytes, ct);
+            refImagesConfig.Add(new
+            {
+                screenId = "primary",
+                route = "/",
+                assetId = "primary-reference",
+                role = "mockup",
+                viewport = "desktop",
+                width = 1440,
+                height = 900,
+                theme = "light",
+                state = "default",
+                sha256 = target.ReferenceSha256,
+                mediaType = ext == ".png" ? "image/png" : "image/jpeg",
+                required = true,
+                localPath = pinnedImgPath,
+                archiveRelativePath = $"references/primary/reference{ext}"
+            });
         }
 
         var runnerScriptPath = Path.Combine(AppContext.BaseDirectory, "Execution", "Scripts", "visual-qa-runner.mjs");
@@ -323,10 +434,22 @@ public sealed class VisualQaService
             appUrl = appUrl.TrimEnd('/'),
             targetId = target.TargetId,
             designArtifactId = target.DesignArtifactId,
+            designVersion = target.DesignVersion,
             artifactSource = target.ArtifactSource,
-            specPath = hasDesignArtifacts ? specPath : null,
-            referencePath = hasDesignArtifacts ? refPath : null,
+            artifactBundleSha256 = target.ArtifactBundleSha256,
+            manifestPath = target.Manifest is not null ? manifestPath : null,
+            specPath = hasSpec ? specPath : null,
+            referencePath = hasHtmlRef ? refPath : null,
             verifierScriptPath = hasExternalVerifier ? verifierPath : null,
+            referenceImages = refImagesConfig,
+            boundScreens = boundScreens.Select(s => new
+            {
+                s.ScreenId,
+                s.Name,
+                route = s.Route ?? "/",
+                s.Required
+            }),
+            thresholds = target.Manifest?.Thresholds ?? new DesignQualityThresholds(),
             artifactDir,
             taskId = run.TaskId,
             issueKey = run.IssueKey,
@@ -380,6 +503,16 @@ public sealed class VisualQaService
                 run.VisualChecksJson = vcEl.GetRawText();
             if (root.TryGetProperty("deviations", out var devEl))
                 run.DeviationsJson = devEl.GetRawText();
+            if (root.TryGetProperty("screenResults", out var srEl))
+                run.ScreenResultsJson = srEl.GetRawText();
+            if (root.TryGetProperty("multimodalComparison", out var mcEl))
+                run.MultimodalComparisonJson = mcEl.GetRawText();
+            if (root.TryGetProperty("screensExpected", out var seEl) && seEl.TryGetInt32(out var se))
+                run.ScreensExpected = se;
+            if (root.TryGetProperty("screensVerified", out var svEl) && svEl.TryGetInt32(out var sv))
+                run.ScreensVerified = sv;
+            if (root.TryGetProperty("imagesCompared", out var icEl) && icEl.TryGetInt32(out var ic))
+                run.ImagesCompared = ic;
 
             var verifierErr = root.TryGetProperty("verifierError", out var veEl) ? veEl.GetString() : null;
             if (exitCode == 0 && string.Equals(verdict, "PASS", StringComparison.OrdinalIgnoreCase) && failed == 0 && string.IsNullOrWhiteSpace(verifierErr))
@@ -429,6 +562,7 @@ public sealed class VisualQaService
         VerifierScriptSha256 = target.VerifierScriptSha256,
         DesignArtifactId = target.DesignArtifactId,
         DesignArtifactSource = target.ArtifactSource,
+        DesignArtifactHash = target.ArtifactBundleSha256 ?? target.ReferenceSha256,
         DeveloperWorkerId = developerWorkerId,
         ReviewerId = reviewerId,
         IndependentReview = !string.Equals(developerWorkerId, reviewerId, StringComparison.OrdinalIgnoreCase),

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using FactoryCentral.Application.Contracts;
+using FactoryCentral.Domain.Execution;
 using FactoryCentral.Domain.Requirements;
 using FactoryCentral.Infrastructure.Execution;
 using FactoryCentral.Infrastructure.Jira;
@@ -60,16 +61,18 @@ public sealed class JiraProvisionerService
         ParsedApprovedRequirement parsed,
         CancellationToken ct = default)
     {
+        DesignArtifactManifest? validatedManifest = null;
         if (_visualTargets is not null)
         {
-            try
+            var daRes = await _visualTargets.ValidateAndImportForRequirementAsync(requirement, ct: ct);
+            if (!daRes.Success)
             {
-                await _visualTargets.EnsureDesignArtifactForRequirementAsync(requirement, ct);
+                var errMsg = $"[{daRes.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid}] {daRes.ErrorMessage ?? "Design artifact validation failed."}";
+                await SetStateAsync(requirement.Id, RequirementProcessingState.Rejected, errMsg, ct);
+                await RecordEventAsync(requirement, "design_artifact_rejected", false, errMsg, null, ct);
+                return new ProvisioningResult(false, RequirementProcessingState.Rejected, 0, 0, 0, errMsg, RetryEligible: false);
             }
-            catch
-            {
-                // Non-fatal here; VisualTargetResolver also persists/verifies fail-closed on task execution/QA
-            }
+            validatedManifest = daRes.Manifest;
         }
         var opts = _jira.ResolveOptions();
         if (!JiraRestClient.IsConfigured(opts))
@@ -119,7 +122,7 @@ public sealed class JiraProvisionerService
         int createdCount = 0;
         int reconciledCount = 0;
         int alreadyProvisionedCount = 0;
-        var plannedTickets = BuildPlannedTickets(requirement, parsed, mapping);
+        var plannedTickets = BuildPlannedTickets(requirement, parsed, mapping, validatedManifest);
         string? epicKey = null;
 
         var epicSpec = plannedTickets.FirstOrDefault(t => t.IsEpic);
@@ -799,7 +802,8 @@ public sealed class JiraProvisionerService
     public static PlannedJiraTicketSpec[] BuildPlannedTickets(
         IncomingRequirement req,
         ParsedApprovedRequirement parsed,
-        RequirementJiraMapping mapping)
+        RequirementJiraMapping mapping,
+        DesignArtifactManifest? designManifest = null)
     {
         var baseLabels = ParseLabels(mapping.LabelsJson, mapping.ReadyForAiLabel);
         var components = ParseStringArray(mapping.ComponentsJson);
@@ -815,7 +819,7 @@ public sealed class JiraProvisionerService
                 IssueType: mapping.EpicIssueType,
                 InitialStatus: mapping.InitialStatus,
                 Summary: $"[{parsed.RequirementId}] {parsed.Title}",
-                Description: BuildEpicDescription(req, parsed),
+                Description: BuildEpicDescription(req, parsed, designManifest),
                 TechnicalRequirements: parsed.TechnicalRequirements,
                 AcceptanceCriteria: parsed.AcceptanceCriteria,
                 Tests: parsed.TestingRequirements,
@@ -841,7 +845,7 @@ public sealed class JiraProvisionerService
                 IssueType: mapping.TaskIssueType,
                 InitialStatus: mapping.InitialStatus,
                 Summary: $"[{task.Id}] {task.Title}",
-                Description: BuildTaskDescription(req, parsed, task),
+                Description: BuildTaskDescription(req, parsed, task, designManifest),
                 TechnicalRequirements: task.TechnicalRequirements,
                 AcceptanceCriteria: task.AcceptanceCriteria,
                 Tests: task.Tests,
@@ -867,7 +871,10 @@ public sealed class JiraProvisionerService
         item.Contains("dry-run", StringComparison.OrdinalIgnoreCase) ||
         item.Contains("dry run", StringComparison.OrdinalIgnoreCase);
 
-    public static string BuildEpicDescription(IncomingRequirement req, ParsedApprovedRequirement parsed)
+    public static string BuildEpicDescription(
+        IncomingRequirement req,
+        ParsedApprovedRequirement parsed,
+        DesignArtifactManifest? designManifest = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Requirement ID: {parsed.RequirementId} (v{parsed.Version})");
@@ -878,6 +885,26 @@ public sealed class JiraProvisionerService
         if (req.PublicationPrNumber.HasValue)
             sb.AppendLine($"Publication PR: #{req.PublicationPrNumber} (merge: {req.MergeCommitSha ?? req.GitHubCommitSha})");
         sb.AppendLine($"Payload SHA-256: {parsed.PayloadHash}");
+        if (designManifest is not null && designManifest.VisualRequired)
+        {
+            sb.AppendLine($"Design Artifact ID: {designManifest.DesignArtifactId}");
+            sb.AppendLine($"Design Version: {designManifest.DesignVersion}");
+            sb.AppendLine($"Design Bundle SHA-256: {designManifest.ArtifactBundleSha256}");
+            if (!string.IsNullOrWhiteSpace(designManifest.ManifestPath))
+                sb.AppendLine($"Design Manifest: {designManifest.ManifestPath} (sha256: {designManifest.ManifestSha256})");
+            if (designManifest.ReferenceHtml is not null)
+                sb.AppendLine($"HTML Prototype Link: {designManifest.ReferenceHtml.ImmutableBlobUrl ?? designManifest.ReferenceHtml.Path} (sha256: {designManifest.ReferenceHtml.Sha256})");
+            if (designManifest.Screens.Count > 0)
+            {
+                sb.AppendLine($"Design Screens ({designManifest.Screens.Count}):");
+                foreach (var scr in designManifest.Screens)
+                {
+                    sb.AppendLine($"- [{scr.ScreenId}] {scr.Name} (route={scr.Route ?? "/"}, assets={scr.SafeAssets.Count})");
+                    foreach (var asset in scr.SafeAssets)
+                        sb.AppendLine($"  * {asset.Role} ({asset.Viewport}/{asset.Theme}/{asset.State}): {asset.ImmutableBlobUrl ?? asset.Path} [sha256={asset.Sha256}]");
+                }
+            }
+        }
         sb.AppendLine();
         sb.AppendLine($"Objective: {parsed.Objective}");
         sb.AppendLine();
@@ -901,7 +928,11 @@ public sealed class JiraProvisionerService
         return sb.ToString();
     }
 
-    public static string BuildTaskDescription(IncomingRequirement req, ParsedApprovedRequirement parsed, ParsedApprovedTask task)
+    public static string BuildTaskDescription(
+        IncomingRequirement req,
+        ParsedApprovedRequirement parsed,
+        ParsedApprovedTask task,
+        DesignArtifactManifest? designManifest = null)
     {
         var blocksTasks = parsed.Tasks
             .Where(t => t.DependsOn.Contains(task.Id, StringComparer.Ordinal))
@@ -964,18 +995,56 @@ public sealed class JiraProvisionerService
             testingRequirements = parsed.TestingRequirements,
             tasks = new[] { new { title = task.Title, description = task.Description, scope = task.Scope, technicalRequirements = task.TechnicalRequirements, acceptanceCriteria = task.AcceptanceCriteria } }
         }, FactoryJson.Options);
-        var designIntent = DesignIntentExtractor.Extract(
-            parsed.ProjectId, parsed.RequirementId, parsed.Version, parsed.PayloadHash, parsedPayloadSnapshot,
-            taskSummary: task.Title, taskDescription: task.Description);
-        if (designIntent.IsUiProject)
+        if (designManifest is not null && designManifest.VisualRequired)
         {
-            var shortHash = parsed.PayloadHash.Length >= 8 ? parsed.PayloadHash[..8] : parsed.PayloadHash;
-            sb.AppendLine();
-            sb.AppendLine("Immutable UI/UX Design Reference:");
-            sb.AppendLine($"- Design Artifact ID: DES-{parsed.RequirementId}-v{parsed.Version}-{shortHash}");
-            sb.AppendLine($"- Brand Identity: {designIntent.BrandName} ({designIntent.AppArchetype}, layout={designIntent.LayoutArchitecture}, themes={string.Join("/", designIntent.SupportedThemes)})");
-            sb.AppendLine($"- Expected Screens: {string.Join(", ", designIntent.Screens.Select(s => $"{s.Label} ({s.Path})"))}");
-            sb.AppendLine($"- Core Components: {string.Join(", ", designIntent.Components.Select(c => c.Name))}");
+            var binding = designManifest.TaskBindings.FirstOrDefault(b =>
+                string.Equals(b.TaskId, task.Id, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(b.TaskTitle, task.Title, StringComparison.OrdinalIgnoreCase));
+            var boundScreens = designManifest.ResolveScreensForTask(task.Id, task.Title);
+
+            if (binding is { ExplicitNonUi: true } || boundScreens.Count == 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("Design Scope: Non-UI task (no approved design screens bound to this ticket).");
+            }
+            else
+            {
+                sb.AppendLine();
+                sb.AppendLine("Immutable UI/UX Design Reference:");
+                sb.AppendLine($"- Design Artifact ID: {designManifest.DesignArtifactId}");
+                sb.AppendLine($"- Design Version: {designManifest.DesignVersion}");
+                sb.AppendLine($"- Pinned Knowledge Commit: {designManifest.KnowledgeCommit}");
+                sb.AppendLine($"- Design Bundle SHA-256: {designManifest.ArtifactBundleSha256}");
+                if (designManifest.ReferenceHtml is not null)
+                    sb.AppendLine($"- Executable HTML Prototype: {designManifest.ReferenceHtml.ImmutableBlobUrl ?? designManifest.ReferenceHtml.Path} (sha256: {designManifest.ReferenceHtml.Sha256})");
+                sb.AppendLine($"- Affected Screens: {string.Join(", ", boundScreens.Select(s => $"{s.ScreenId} ({s.Name} @ {s.Route ?? "/"})"))}");
+                foreach (var screen in boundScreens)
+                {
+                    sb.AppendLine($"- Screen '{screen.ScreenId}' ({screen.Name}):");
+                    foreach (var asset in screen.SafeAssets)
+                        sb.AppendLine($"  * Design Link [{asset.Role}/{asset.Viewport}/{asset.Theme}/{asset.State}]: {asset.ImmutableBlobUrl ?? asset.Path} (sha256: {asset.Sha256})");
+                    foreach (var inter in screen.SafeInteractionSpecs)
+                        sb.AppendLine($"  * Interaction Spec: {inter}");
+                    foreach (var ac in screen.SafeAcceptanceCriteria)
+                        sb.AppendLine($"  * Design Acceptance Criteria: {ac}");
+                }
+            }
+        }
+        else
+        {
+            var designIntent = DesignIntentExtractor.Extract(
+                parsed.ProjectId, parsed.RequirementId, parsed.Version, parsed.PayloadHash, parsedPayloadSnapshot,
+                taskSummary: task.Title, taskDescription: task.Description);
+            if (designIntent.IsUiProject)
+            {
+                var shortHash = parsed.PayloadHash.Length >= 8 ? parsed.PayloadHash[..8] : parsed.PayloadHash;
+                sb.AppendLine();
+                sb.AppendLine("Immutable UI/UX Design Reference:");
+                sb.AppendLine($"- Design Artifact ID: DES-{parsed.RequirementId}-v{parsed.Version}-{shortHash}");
+                sb.AppendLine($"- Brand Identity: {designIntent.BrandName} ({designIntent.AppArchetype}, layout={designIntent.LayoutArchitecture}, themes={string.Join("/", designIntent.SupportedThemes)})");
+                sb.AppendLine($"- Expected Screens: {string.Join(", ", designIntent.Screens.Select(s => $"{s.Label} ({s.Path})"))}");
+                sb.AppendLine($"- Core Components: {string.Join(", ", designIntent.Components.Select(c => c.Name))}");
+            }
         }
         sb.AppendLine();
         sb.AppendLine("Manual Review Gate: Review requirements, dependencies and acceptance criteria in Jira before marking Ready for AI.");

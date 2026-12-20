@@ -59,7 +59,7 @@ public partial class WorkerSshClient
     public virtual Task<WorkerResult> Run(StoredWorkerRef stored, string? command, string? directory, int timeout,
         CancellationToken cancelled) => Run(stored, command, directory, null, timeout, cancelled);
 
-    public Task<WorkerResult> Publish(StoredWorkerRef stored, string path, byte[] contents, int timeout,
+    public virtual Task<WorkerResult> Publish(StoredWorkerRef stored, string path, byte[] contents, int timeout,
         CancellationToken cancelled) => Run(stored, null, null, new(path, contents), timeout, cancelled);
 
     public Task<WorkerResult> UploadBundle(StoredWorkerRef stored, string path, byte[] contents, int timeout,

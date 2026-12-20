@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using FactoryCentral.Application.Contracts;
+using FactoryCentral.Domain.Execution;
 using FactoryCentral.Domain.Requirements;
 using FactoryCentral.Infrastructure.ControlCenter;
 using FactoryCentral.Infrastructure.Execution;
@@ -214,6 +215,7 @@ public sealed partial class RequirementSyncService : BackgroundService
     private readonly JiraSyncBackService? _jiraSyncBack;
     private readonly JiraTaskPollingService? _jiraPoller;
     private readonly ExecutionOrchestratorService? _orchestrator;
+    private readonly VisualTargetResolver? _visualTargets;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly SemaphoreSlim _readyForAiLock = new(1, 1);
     private readonly SemaphoreSlim _wakeSignal = new(0, int.MaxValue);
@@ -232,7 +234,8 @@ public sealed partial class RequirementSyncService : BackgroundService
         ProjectOnboardingService? onboarding = null,
         JiraSyncBackService? jiraSyncBack = null,
         JiraTaskPollingService? jiraPoller = null,
-        ExecutionOrchestratorService? orchestrator = null)
+        ExecutionOrchestratorService? orchestrator = null,
+        VisualTargetResolver? visualTargets = null)
     {
         _dbFactory = dbFactory;
         _github = github;
@@ -246,6 +249,7 @@ public sealed partial class RequirementSyncService : BackgroundService
         _jiraSyncBack = jiraSyncBack;
         _jiraPoller = jiraPoller;
         _orchestrator = orchestrator;
+        _visualTargets = visualTargets;
     }
 
     public void WakeUp()
@@ -1198,7 +1202,19 @@ public sealed partial class RequirementSyncService : BackgroundService
                     SourceRepository = resolved.SourceRepository,
                     SourceCommit = resolved.SourceCommit
                 };
-                var planned = JiraProvisionerService.BuildPlannedTickets(req, resolvedParsed, mapping);
+                var designOutcome = await ValidateAndImportDesignForRequirementAsync(db, req, ct);
+                if (!designOutcome.Ok)
+                {
+                    req.ProcessingState = RequirementProcessingState.Rejected;
+                    req.UnifiedStatus = "Failed";
+                    req.LastError = designOutcome.Error;
+                    req.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    await db.SaveChangesAsync(ct);
+                    failed++;
+                    messages.Add($"{req.RequirementId} v{req.Version}: {designOutcome.Error}");
+                    continue;
+                }
+                var planned = JiraProvisionerService.BuildPlannedTickets(req, resolvedParsed, mapping, designOutcome.Manifest);
                 var liveFp = ComputeReviewFingerprint(resolvedParsed, resolved.SourceRepository, resolved.SourceBranch, resolved.SourceCommit, mapping, planned);
                 var needsDryRunCheck = !string.Equals(req.ReviewedDryRunFingerprint, liveFp, StringComparison.Ordinal) &&
                     req.ProcessingState != RequirementProcessingState.RetryPending &&
@@ -1546,6 +1562,40 @@ public sealed partial class RequirementSyncService : BackgroundService
         var localMappings = await db.RequirementJiraMappings.AsNoTracking().ToListAsync(ct);
         var activeMapping = localMappings.FirstOrDefault(m => string.Equals(m.ProjectId, parsed.ProjectId, StringComparison.OrdinalIgnoreCase) && m.IsActive);
 
+        DesignArtifactManifest? validatedManifest = null;
+        if (_visualTargets is not null)
+        {
+            var tokenForDesign = await ResolveTokenAsync(db, cfg.CredentialId, ct);
+            var daRes = await _visualTargets.ValidateAndImportForRequirementAsync(
+                existing,
+                $"https://github.com/{cfg.RepoOwner}/{cfg.RepoName}",
+                tokenForDesign,
+                ct);
+            if (!daRes.Success)
+            {
+                var errMsg = $"[{daRes.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid}] {daRes.ErrorMessage ?? "Design artifact validation failed."}";
+                existing.ValidationStatus = RequirementValidationStatus.Rejected;
+                existing.ValidationErrorsJson = JsonSerializer.Serialize(new[] { errMsg });
+                existing.ProcessingState = RequirementProcessingState.Rejected;
+                existing.UnifiedStatus = "Failed";
+                existing.LastError = errMsg;
+                db.RequirementSyncEvents.Add(new RequirementSyncEvent
+                {
+                    RequirementId = parsed.RequirementId,
+                    RequirementVersion = parsed.Version,
+                    EventType = "design_artifact_rejected",
+                    State = "Failed",
+                    Message = errMsg
+                });
+                await db.SaveChangesAsync(ct);
+                _store?.RecordAuditLog(parsed.RequirementId, "design_artifact_rejected",
+                    $"{parsed.RequirementId} v{parsed.Version}: {errMsg}", false);
+                return new(isNew, false, false, true, RequirementProcessingState.Rejected,
+                    $"{parsed.RequirementId} v{parsed.Version}: {errMsg}", Failed: 1);
+            }
+            validatedManifest = daRes.Manifest;
+        }
+
         if (discoverOnly)
         {
             existing.UnifiedStatus = ComputeUnifiedStatus(existing, localProjects, localMappings);
@@ -1648,7 +1698,7 @@ public sealed partial class RequirementSyncService : BackgroundService
             await db.SaveChangesAsync(ct);
         }
 
-        var planned = JiraProvisionerService.BuildPlannedTickets(existing, resolvedParsed, activeMapping);
+        var planned = JiraProvisionerService.BuildPlannedTickets(existing, resolvedParsed, activeMapping, validatedManifest);
         var liveFingerprint = ComputeReviewFingerprint(resolvedParsed, sourcePin.SourceRepository, sourcePin.SourceBranch, sourcePin.SourceCommit, activeMapping, planned);
 
         if (requireReviewedFingerprint)
@@ -1790,6 +1840,60 @@ public sealed partial class RequirementSyncService : BackgroundService
 
         var mapping = await db.RequirementJiraMappings.AsNoTracking()
             .FirstOrDefaultAsync(m => m.ProjectId == parsed.ProjectId && m.IsActive, ct);
+
+        if (_visualTargets is not null)
+        {
+            var tokenForDryRun = await ResolveTokenAsync(db, cfg.CredentialId, ct);
+            var transientReq = new IncomingRequirement
+            {
+                RequirementId = parsed.RequirementId,
+                Version = parsed.Version,
+                ProjectId = parsed.ProjectId,
+                KnowledgeCommit = parsed.KnowledgeCommit,
+                GitHubCommitSha = provenance.Sha,
+                GitHubPath = gitHubPath,
+                GitHubBlobUrl = $"https://github.com/{cfg.RepoOwner}/{cfg.RepoName}/blob/{(!string.IsNullOrWhiteSpace(provenance.Sha) ? provenance.Sha : cfg.Branch)}/{gitHubPath}",
+                PublicationPrNumber = provenance.PullRequestNumber,
+                MergeCommitSha = provenance.MergeCommitSha ?? provenance.Sha,
+                PayloadHash = parsed.PayloadHash,
+                PayloadJson = rawJson ?? (rawBytes is not null ? CanonicalJsonHasher.DecodeStrictUtf8WithoutBom(rawBytes) : "{}")
+            };
+
+            var daRes = await _visualTargets.ValidateDryRunOnlyAsync(
+                transientReq, $"https://github.com/{cfg.RepoOwner}/{cfg.RepoName}", tokenForDryRun, ct);
+
+            if (!daRes.Success)
+            {
+                var errMsg = $"[{daRes.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid}] {daRes.ErrorMessage}";
+                var updatedChecks = preview.Checks.Append(
+                    new DryRunValidationCheckDto("Design Artifact Manifest & Visual Assets", "FAIL", errMsg)).ToArray();
+                var updatedLogs = preview.RawLogs.Append($"[FAIL] Design Artifact Verification: {errMsg}").ToArray();
+                preview = preview with
+                {
+                    OverallState = "REJECTED",
+                    WillProvision = false,
+                    Checks = updatedChecks,
+                    PlannedTickets = [],
+                    RawLogs = updatedLogs
+                };
+            }
+            else if (daRes.HasPinnedAssets && daRes.Manifest is not null)
+            {
+                var summaryMsg = $"Verified design '{daRes.Manifest.DesignArtifactId}' v{daRes.Manifest.DesignVersion} ({daRes.Manifest.Screens.Count} screens, {daRes.Manifest.AllAssets().Count()} assets, bundle={daRes.Manifest.ArtifactBundleSha256[..Math.Min(12, daRes.Manifest.ArtifactBundleSha256.Length)]}...).";
+                var updatedChecks = preview.Checks.Append(
+                    new DryRunValidationCheckDto("Design Artifact Manifest & Visual Assets", "PASS", summaryMsg)).ToArray();
+                var updatedLogs = preview.RawLogs.Append($"[PASS] {summaryMsg}").ToArray();
+                var replanned = mapping is not null && preview.WillProvision
+                    ? JiraProvisionerService.BuildPlannedTickets(transientReq, effectiveParsed ?? parsed, mapping, daRes.Manifest)
+                    : preview.PlannedTickets;
+                preview = preview with
+                {
+                    Checks = updatedChecks,
+                    PlannedTickets = replanned,
+                    RawLogs = updatedLogs
+                };
+            }
+        }
         var localProjects = await db.Projects.AsNoTracking().ToListAsync(ct);
         var localMappings = mapping is not null ? new List<RequirementJiraMapping> { mapping } : new List<RequirementJiraMapping>();
 
@@ -1986,6 +2090,28 @@ public sealed partial class RequirementSyncService : BackgroundService
     {
         var m = Regex.Match(url.Trim(), @"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", RegexOptions.IgnoreCase);
         return m.Success ? $"{m.Groups[1].Value}/{m.Groups[2].Value}" : null;
+    }
+
+    private async Task<(bool Ok, FactoryCentral.Domain.Execution.DesignArtifactManifest? Manifest, string? Error)> ValidateAndImportDesignForRequirementAsync(
+        FactoryCentralDbContext db,
+        IncomingRequirement req,
+        CancellationToken ct)
+    {
+        if (_visualTargets is null)
+            return (true, null, null);
+
+        var cfg = await db.RequirementSources.AsNoTracking().FirstOrDefaultAsync(ct);
+        var repoUrl = cfg is not null && !string.IsNullOrWhiteSpace(cfg.RepoOwner) && !string.IsNullOrWhiteSpace(cfg.RepoName)
+            ? $"https://github.com/{cfg.RepoOwner}/{cfg.RepoName}"
+            : null;
+        var token = cfg is not null ? await ResolveTokenAsync(db, cfg.CredentialId, ct) : null;
+        var daRes = await _visualTargets.ValidateAndImportForRequirementAsync(req, repoUrl, token, ct);
+        if (!daRes.Success)
+        {
+            var errMsg = $"[{daRes.ErrorCode ?? DesignArtifactErrorCodes.ManifestInvalid}] {daRes.ErrorMessage}";
+            return (false, null, errMsg);
+        }
+        return (true, daRes.Manifest, null);
     }
 
     public static string ComputeMappingDigest(RequirementJiraMapping m) =>
@@ -2540,6 +2666,18 @@ public sealed partial class RequirementSyncService : BackgroundService
                 }
 
                 var resolvedParsed = outcome.Parsed with { SourceRepository = sourcePin.SourceRepository, SourceCommit = sourcePin.SourceCommit };
+                var retryDesign = await ValidateAndImportDesignForRequirementAsync(db, req, ct);
+                if (!retryDesign.Ok)
+                {
+                    req.ProcessingState = RequirementProcessingState.Rejected;
+                    req.UnifiedStatus = "Failed";
+                    req.LastError = retryDesign.Error;
+                    req.UpdatedAtUtc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    await db.SaveChangesAsync(ct);
+                    failed++;
+                    messages.Add($"{req.RequirementId} v{req.Version}: {retryDesign.Error}");
+                    continue;
+                }
                 if (autoAuthorize && string.IsNullOrWhiteSpace(req.ReviewedDryRunFingerprint))
                 {
                     var jiraConn = await CheckJiraConnectionCachedAsync(ct);
@@ -2555,7 +2693,7 @@ public sealed partial class RequirementSyncService : BackgroundService
                         failed++;
                         continue;
                     }
-                    var planned = JiraProvisionerService.BuildPlannedTickets(req, resolvedParsed, mapping);
+                    var planned = JiraProvisionerService.BuildPlannedTickets(req, resolvedParsed, mapping, retryDesign.Manifest);
                     req.ReviewedDryRunFingerprint = ComputeReviewFingerprint(resolvedParsed, sourcePin.SourceRepository, sourcePin.SourceBranch, sourcePin.SourceCommit, mapping, planned);
                     req.ReviewedMappingDigest = ComputeMappingDigest(mapping);
                     req.ReviewedPlanDigest = ComputePlanDigest(planned);

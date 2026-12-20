@@ -389,11 +389,35 @@ export interface VisualQaRunDto {
   failureReasonsJson: string;
   designArtifactId?: string | null;
   designArtifactSource?: string | null;
+  designArtifactHash?: string | null;
   deviationsJson?: string | null;
+  screenResultsJson?: string | null;
+  multimodalComparisonJson?: string | null;
+  screensExpected?: number;
+  screensVerified?: number;
+  imagesCompared?: number;
   isStale: boolean;
   staleReason?: string | null;
   createdAtUtc: string;
   completedAtUtc?: string | null;
+}
+
+export interface DesignArtifactAssetDto {
+  id: string;
+  screenId: string;
+  assetId: string;
+  role: string;
+  repoPath: string;
+  mediaType: string;
+  sizeBytes: number;
+  viewport: string;
+  width?: number | null;
+  height?: number | null;
+  theme: string;
+  state: string;
+  sha256: string;
+  immutableBlobUrl?: string | null;
+  url: string;
 }
 
 export interface ApprovedDesignArtifactDto {
@@ -408,11 +432,21 @@ export interface ApprovedDesignArtifactDto {
   uiFrameworkHint: string;
   appArchetype: string;
   brandName: string;
+  designVersion?: string | null;
+  manifestPath?: string | null;
+  manifestSha256?: string | null;
+  artifactBundleSha256?: string | null;
+  assetCount?: number;
+  totalAssetBytes?: number;
+  hasImageAssets?: boolean;
+  hasHtmlPrototype?: boolean;
   designSpecSha256: string;
   referenceHtmlSha256: string;
   routesJson: string;
   componentSpecsJson: string;
   acceptanceCriteriaJson: string;
+  manifestJson?: string | null;
+  assets?: DesignArtifactAssetDto[];
   previewUrl?: string;
 }
 

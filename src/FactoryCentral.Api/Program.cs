@@ -148,6 +148,7 @@ builder.Services.AddSingleton<QualityGateEvaluatorService>();
 builder.Services.AddSingleton<VisualQaService>();
 builder.Services.AddSingleton<WorkerAiProbeService>();
 builder.Services.AddSingleton<SmartScheduler>();
+builder.Services.AddSingleton<WorkerDesignStagingService>();
 builder.Services.AddSingleton<AiAccountService>();
 builder.Services.AddSingleton<JiraProvisionerService>();
 builder.Services.AddSingleton<ProjectOnboardingService>();

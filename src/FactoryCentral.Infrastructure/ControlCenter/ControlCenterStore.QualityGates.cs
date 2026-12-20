@@ -237,8 +237,14 @@ public partial class ControlCenterStore
                 existing.ApiFailuresJson = run.ApiFailuresJson;
                 existing.DesignArtifactId = run.DesignArtifactId;
                 existing.DesignArtifactSource = run.DesignArtifactSource;
+                existing.DesignArtifactHash = run.DesignArtifactHash;
                 existing.VisualChecksJson = run.VisualChecksJson;
                 existing.DeviationsJson = run.DeviationsJson;
+                existing.ScreenResultsJson = run.ScreenResultsJson;
+                existing.MultimodalComparisonJson = run.MultimodalComparisonJson;
+                existing.ScreensExpected = run.ScreensExpected;
+                existing.ScreensVerified = run.ScreensVerified;
+                existing.ImagesCompared = run.ImagesCompared;
                 existing.IsStale = run.IsStale;
                 existing.StaleReason = run.StaleReason;
                 existing.CompletedAtUtc = run.CompletedAtUtc;
@@ -732,6 +738,16 @@ public partial class ControlCenterStore
 
             if (existing is not null)
             {
+                if (existing.ArtifactSource == DesignArtifactSources.PinnedKnowledge &&
+                    artifact.ArtifactSource == DesignArtifactSources.PinnedKnowledge &&
+                    !string.IsNullOrWhiteSpace(existing.ArtifactBundleSha256) &&
+                    !string.IsNullOrWhiteSpace(artifact.ArtifactBundleSha256) &&
+                    !string.Equals(existing.ArtifactBundleSha256, artifact.ArtifactBundleSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Immutable ApprovedDesignArtifact conflict for '{existing.Id}': bundle SHA-256 '{existing.ArtifactBundleSha256}' cannot be overwritten with '{artifact.ArtifactBundleSha256}'.");
+                }
+
                 if (existing.ArtifactSource == DesignArtifactSources.GeneratedFromIntent &&
                     artifact.ArtifactSource == DesignArtifactSources.PinnedKnowledge)
                 {
@@ -745,6 +761,32 @@ public partial class ControlCenterStore
                     existing.KnowledgeCommit = artifact.KnowledgeCommit;
                     existing.SpecPath = artifact.SpecPath;
                     existing.ReferencePath = artifact.ReferencePath;
+                    existing.DesignVersion = artifact.DesignVersion;
+                    existing.ManifestPath = artifact.ManifestPath;
+                    existing.ManifestSha256 = artifact.ManifestSha256;
+                    existing.ArtifactBundleSha256 = artifact.ArtifactBundleSha256;
+                    existing.ManifestJson = artifact.ManifestJson;
+                    existing.TaskBindingsJson = artifact.TaskBindingsJson;
+                    existing.AssetCount = artifact.AssetCount;
+                    existing.TotalAssetBytes = artifact.TotalAssetBytes;
+                    existing.HasImageAssets = artifact.HasImageAssets;
+                    existing.HasHtmlPrototype = artifact.HasHtmlPrototype;
+                    existing.LocalCacheRelativeDir = artifact.LocalCacheRelativeDir;
+                    db.SaveChanges();
+                }
+                else if (string.IsNullOrWhiteSpace(existing.ManifestJson) && !string.IsNullOrWhiteSpace(artifact.ManifestJson))
+                {
+                    existing.DesignVersion = artifact.DesignVersion;
+                    existing.ManifestPath = artifact.ManifestPath;
+                    existing.ManifestSha256 = artifact.ManifestSha256;
+                    existing.ArtifactBundleSha256 = artifact.ArtifactBundleSha256;
+                    existing.ManifestJson = artifact.ManifestJson;
+                    existing.TaskBindingsJson = artifact.TaskBindingsJson;
+                    existing.AssetCount = artifact.AssetCount;
+                    existing.TotalAssetBytes = artifact.TotalAssetBytes;
+                    existing.HasImageAssets = artifact.HasImageAssets;
+                    existing.HasHtmlPrototype = artifact.HasHtmlPrototype;
+                    existing.LocalCacheRelativeDir = artifact.LocalCacheRelativeDir;
                     db.SaveChanges();
                 }
                 return existing;

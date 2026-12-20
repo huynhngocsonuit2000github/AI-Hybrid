@@ -5,10 +5,11 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using FactoryCentral.Application.Contracts;
 using FactoryCentral.Infrastructure.Connectivity;
+using Microsoft.Extensions.Configuration;
 
 namespace FactoryCentral.Infrastructure.GitHub;
 
-public sealed record GitHubTreeEntry(string Path, string Type, string Sha, long Size);
+public sealed record GitHubTreeEntry(string Path, string Type, string Sha, long Size, string? Mode = null);
 
 public sealed record GitHubCommitProvenance(
     bool Found,
@@ -41,8 +42,9 @@ public sealed record GitHubCommitProvenance(
     bool? FileAbsentInMergeParent = null,
     string? PullRequestHeadFileBlobSha = null);
 
-public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessageHandler? httpHandler = null) : IDisposable
+public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessageHandler? httpHandler = null, IConfiguration? config = null) : IDisposable
 {
+    private readonly string? _loopbackApiOverride = ResolveLoopbackOverride(config);
     private readonly HttpClient _http = new(
         httpHandler ?? new HttpClientHandler
         {
@@ -53,6 +55,24 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessage
     {
         Timeout = TimeSpan.FromSeconds(25)
     };
+
+    private static string? ResolveLoopbackOverride(IConfiguration? config)
+    {
+        var env = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+                  ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT");
+        if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var raw = config?["Factory:GitHubApiBaseUrl"];
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        if (Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+            uri.IsLoopback)
+        {
+            return raw.Trim().TrimEnd('/');
+        }
+        return null;
+    }
 
     public async Task<(bool Success, string AuthStatus, string Detail)> TestCredential(
         string username, string token, CancellationToken cancellation)
@@ -537,8 +557,9 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessage
                     var type = item.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "";
                     var sha = item.TryGetProperty("sha", out var s) ? s.GetString() ?? "" : "";
                     var size = item.TryGetProperty("size", out var sz) && sz.TryGetInt64(out var szv) ? szv : 0;
+                    var mode = item.TryGetProperty("mode", out var md) ? md.GetString() : null;
                     if (!string.IsNullOrEmpty(path))
-                        list.Add(new(path, type, sha, size));
+                        list.Add(new(path, type, sha, size, mode));
                 }
             }
             return (true, list.ToArray(), null, false);
@@ -659,6 +680,17 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessage
 
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
+            if (root.TryGetProperty("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String)
+            {
+                var entryType = typeEl.GetString();
+                if (!string.Equals(entryType, "file", StringComparison.OrdinalIgnoreCase))
+                    return (false, null, null, $"Entry '{path}' has type '{entryType}'; symlinks, submodules, and directories are forbidden.");
+            }
+            if (root.TryGetProperty("size", out var sizeEl) && sizeEl.TryGetInt64(out var declaredSize) &&
+                declaredSize > 16L * 1024 * 1024)
+            {
+                return (false, null, null, $"File '{path}' declared size ({declaredSize} bytes) exceeds 16 MiB fetch cap.");
+            }
             var sha = root.TryGetProperty("sha", out var sEl) ? sEl.GetString() : null;
             if (!string.IsNullOrEmpty(sha))
             {
@@ -888,9 +920,20 @@ public sealed partial class GitHubClientService(WorkerSshClient ssh, HttpMessage
         return true;
     }
 
-    private static HttpRequestMessage NewRequest(HttpMethod method, string url, string? token)
+    private HttpRequestMessage NewRequest(HttpMethod method, string url, string? token)
     {
-        var request = new HttpRequestMessage(method, url);
+        var targetUrl = url;
+        if (_loopbackApiOverride is not null &&
+            url.StartsWith("https://api.github.com/", StringComparison.OrdinalIgnoreCase))
+        {
+            targetUrl = _loopbackApiOverride + url["https://api.github.com".Length..];
+        }
+        else if (_loopbackApiOverride is not null &&
+                 string.Equals(url, "https://api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            targetUrl = _loopbackApiOverride;
+        }
+        var request = new HttpRequestMessage(method, targetUrl);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.UserAgent.ParseAdd("FactoryCentral/2.0");
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");

@@ -832,12 +832,39 @@ public static class ControlCenterEndpoints
                     design.UiFrameworkHint,
                     design.AppArchetype,
                     design.BrandName,
+                    design.DesignVersion,
+                    design.ManifestPath,
+                    design.ManifestSha256,
+                    design.ArtifactBundleSha256,
+                    design.AssetCount,
+                    design.TotalAssetBytes,
+                    design.HasImageAssets,
+                    design.HasHtmlPrototype,
                     design.DesignSpecSha256,
                     design.ReferenceHtmlSha256,
                     design.DesignIntentJson,
                     design.ComponentSpecsJson,
                     design.AcceptanceCriteriaJson,
                     design.RoutesJson,
+                    design.ManifestJson,
+                    assets = store.ListDesignArtifactAssets(design.Id).Select(a => new
+                    {
+                        a.Id,
+                        a.ScreenId,
+                        a.AssetId,
+                        a.Role,
+                        a.RepoPath,
+                        a.MediaType,
+                        a.SizeBytes,
+                        a.Viewport,
+                        a.Width,
+                        a.Height,
+                        a.Theme,
+                        a.State,
+                        a.Sha256,
+                        a.ImmutableBlobUrl,
+                        url = $"/api/v2/quality-gates/design-artifacts/{Uri.EscapeDataString(design.Id)}/assets/{Uri.EscapeDataString(a.AssetId)}"
+                    }),
                     design.CreatedAtUtc,
                     previewUrl = $"/api/v2/quality-gates/design-artifacts/{Uri.EscapeDataString(design.Id)}/reference"
                 }
@@ -847,7 +874,13 @@ public static class ControlCenterEndpoints
         v2.MapGet("/quality-gates/design-artifacts/{artifactId}", async (string artifactId, FactoryCentralDbContext db, CancellationToken ct) =>
         {
             var art = await db.ApprovedDesignArtifacts.AsNoTracking().FirstOrDefaultAsync(a => a.Id == artifactId, ct);
-            return art is null ? Results.NotFound() : Results.Ok(art);
+            if (art is null) return Results.NotFound();
+            var assets = await db.DesignArtifactAssets.AsNoTracking()
+                .Where(a => a.ArtifactId == artifactId)
+                .OrderBy(a => a.ScreenId)
+                .ThenBy(a => a.AssetId)
+                .ToListAsync(ct);
+            return Results.Ok(new { artifact = art, assets });
         });
 
         v2.MapGet("/quality-gates/design-artifacts/{artifactId}/reference", async (string artifactId, FactoryCentralDbContext db, CancellationToken ct) =>
@@ -856,6 +889,33 @@ public static class ControlCenterEndpoints
             if (art is null || string.IsNullOrWhiteSpace(art.ReferenceHtml))
                 return Results.NotFound();
             return Results.Content(art.ReferenceHtml, "text/html; charset=utf-8");
+        });
+
+        v2.MapGet("/quality-gates/design-artifacts/{artifactId}/assets/{assetId}", async (
+            string artifactId, string assetId, FactoryCentralDbContext db, IConfiguration config, CancellationToken ct) =>
+        {
+            var asset = await db.DesignArtifactAssets.AsNoTracking()
+                .FirstOrDefaultAsync(a => a.ArtifactId == artifactId && a.AssetId == assetId, ct);
+            if (asset is null) return Results.NotFound();
+            var bytes = FactoryCentral.Infrastructure.Execution.DesignArtifactBlobStore.TryReadVerifiedBlob(config, asset.Sha256, out var err);
+            if (err is not null)
+                return Results.UnprocessableEntity(new { errorCode = FactoryCentral.Infrastructure.Execution.DesignArtifactErrorCodes.HashMismatch, error = err });
+            if (bytes is null)
+                return Results.NotFound(new { error = "Asset blob not present on host." });
+            return Results.File(bytes, asset.MediaType, enableRangeProcessing: false);
+        });
+
+        v2.MapGet("/quality-gates/visual-qa/{runId}/screenshot/{fileName}", async (
+            string runId, string fileName, FactoryCentralDbContext db, CancellationToken ct) =>
+        {
+            var run = await db.VisualQaRuns.AsNoTracking().FirstOrDefaultAsync(v => v.Id == runId, ct);
+            if (run is null || string.IsNullOrWhiteSpace(run.ArtifactDir)) return Results.NotFound();
+            if (!FactoryCentral.Infrastructure.Execution.DesignArtifactSecurityValidator.ValidateStagingContainment(run.ArtifactDir, fileName, out var fullPath))
+                return Results.BadRequest(new { error = "Unsafe screenshot filename." });
+            if (!File.Exists(fullPath)) return Results.NotFound();
+            var info = new FileInfo(fullPath);
+            if (info.LinkTarget is not null) return Results.BadRequest(new { error = "Symlink forbidden." });
+            return Results.File(await File.ReadAllBytesAsync(fullPath, ct), "image/png");
         });
 
         v2.MapPost("/quality-gates/tasks/{issueKey}/evaluate", async (string issueKey, string? phase,

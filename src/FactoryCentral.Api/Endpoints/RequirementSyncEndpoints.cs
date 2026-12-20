@@ -95,29 +95,51 @@ public static class RequirementSyncEndpoints
         {
             var req = await db.IncomingRequirements.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct);
             if (req is null) return Results.NotFound(new { error = "Requirement record not found." });
-            var artifact = await visualTargets.EnsureDesignArtifactForRequirementAsync(req, ct);
-            return Results.Ok(new
+            try
             {
-                artifact.Id,
-                artifact.RequirementId,
-                artifact.RequirementVersion,
-                artifact.PayloadHash,
-                artifact.ProjectId,
-                artifact.TargetId,
-                artifact.ArtifactSource,
-                artifact.IsUiProject,
-                artifact.UiFrameworkHint,
-                artifact.AppArchetype,
-                artifact.BrandName,
-                artifact.DesignSpecSha256,
-                artifact.ReferenceHtmlSha256,
-                artifact.DesignIntentJson,
-                artifact.ComponentSpecsJson,
-                artifact.AcceptanceCriteriaJson,
-                artifact.RoutesJson,
-                artifact.DesignSpecJson,
-                previewUrl = $"/api/v2/quality-gates/design-artifacts/{Uri.EscapeDataString(artifact.Id)}/reference"
-            });
+                var artifact = await visualTargets.EnsureDesignArtifactForRequirementAsync(req, ct);
+                var assets = await db.DesignArtifactAssets.AsNoTracking()
+                    .Where(a => a.ArtifactId == artifact.Id)
+                    .OrderBy(a => a.ScreenId)
+                    .ThenBy(a => a.AssetId)
+                    .ToListAsync(ct);
+                return Results.Ok(new
+                {
+                    artifact.Id,
+                    artifact.RequirementId,
+                    artifact.RequirementVersion,
+                    artifact.PayloadHash,
+                    artifact.ProjectId,
+                    artifact.TargetId,
+                    artifact.ArtifactSource,
+                    artifact.IsUiProject,
+                    artifact.UiFrameworkHint,
+                    artifact.AppArchetype,
+                    artifact.BrandName,
+                    artifact.DesignVersion,
+                    artifact.ManifestPath,
+                    artifact.ManifestSha256,
+                    artifact.ArtifactBundleSha256,
+                    artifact.AssetCount,
+                    artifact.TotalAssetBytes,
+                    artifact.HasImageAssets,
+                    artifact.HasHtmlPrototype,
+                    artifact.DesignSpecSha256,
+                    artifact.ReferenceHtmlSha256,
+                    artifact.DesignIntentJson,
+                    artifact.ComponentSpecsJson,
+                    artifact.AcceptanceCriteriaJson,
+                    artifact.RoutesJson,
+                    artifact.DesignSpecJson,
+                    artifact.ManifestJson,
+                    assets,
+                    previewUrl = $"/api/v2/quality-gates/design-artifacts/{Uri.EscapeDataString(artifact.Id)}/reference"
+                });
+            }
+            catch (DesignArtifactValidationException ex)
+            {
+                return Results.UnprocessableEntity(new { errorCode = ex.ErrorCode, error = ex.DetailMessage });
+            }
         });
 
         group.MapPost("/incoming/{id:guid}/ready-for-ai", async (

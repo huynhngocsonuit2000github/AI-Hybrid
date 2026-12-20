@@ -208,6 +208,8 @@ public sealed class SmartScheduler
         var diagnostics = new List<SchedulerCandidateDiagnostic>();
         var eligibleCandidates = new List<(WorkerPoolEntry Pool, WorkerAiSelection Selection, Guid? AccountId, int EffectivePriority, bool IsPinned, double RemainingQuotaPercent)>();
 
+        var requiresMultimodal = await DoesJobRequireMultimodalAsync(db, job, ct);
+
         foreach (var candidate in poolWorkers)
         {
             var wid = candidate.WorkerId;
@@ -256,7 +258,7 @@ public sealed class SmartScheduler
             var hasLease = _pool.IsWorkerBusy(wid) || busyWorkerIds.Contains(wid) || (reservedWorkerIds?.Contains(wid) ?? false);
             var hasTerm = _terminals.HasActiveSession(wid);
             var assessment = EvaluateWorkerEligibility(candidate, mw, aiState, account, quotaStatus,
-                hasLease, hasTerm, nowMs, acctActive);
+                hasLease, hasTerm, nowMs, acctActive, requiresMultimodal);
 
             if (!assessment.DispatchReady || !assessment.HasCapacity)
             {
@@ -394,6 +396,7 @@ public sealed class SmartScheduler
             .ToDictionary(g => g.Key, g => g.Count());
 
         var result = new Dictionary<Guid, WorkerEligibilityAssessment>();
+
         foreach (var candidate in poolWorkers)
         {
             var wid = candidate.WorkerId;
@@ -425,7 +428,8 @@ public sealed class SmartScheduler
         bool hasActiveExecutionLease,
         bool hasActiveTerminalSession,
         long nowMs,
-        int? accountActiveCount = null)
+        int? accountActiveCount = null,
+        bool requiresMultimodal = false)
     {
         var schedState = !candidate.SchedulingEnabled ? "Disabled"
             : candidate.IsDraining ? "Draining"
@@ -505,6 +509,14 @@ public sealed class SmartScheduler
         if (observationQuota.IsExhausted)
             return new(true, false, false, false, schedState, "Quota Exhausted", observationQuota.Reason!, false);
 
+        if (requiresMultimodal)
+        {
+            var (mmOk, mmReason) = AssessMultimodalCapability(candidate, managedWorker, aiState);
+            if (!mmOk)
+                return new(true, false, false, false, schedState, "Non-Multimodal",
+                    $"[{DesignArtifactErrorCodes.MultimodalRequired}] {mmReason}", false);
+        }
+
         if (hasActiveTerminalSession)
             return new(true, false, false, true, schedState, "Terminal Active", "Interactive terminal session is active.", false);
 
@@ -519,6 +531,129 @@ public sealed class SmartScheduler
         }
 
         return new(true, false, false, true, schedState, "Dispatch Ready", "Eligible", true);
+    }
+
+    public static (bool Supported, string Reason) AssessMultimodalCapability(
+        WorkerPoolEntry candidate,
+        FactoryCentral.Domain.Workers.Worker? managedWorker,
+        WorkerAiState aiState)
+    {
+        if (managedWorker is not null && !string.IsNullOrWhiteSpace(managedWorker.EnvironmentJson))
+        {
+            try
+            {
+                using var envDoc = System.Text.Json.JsonDocument.Parse(managedWorker.EnvironmentJson);
+                if (envDoc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                    envDoc.RootElement.TryGetProperty("FC_MULTIMODAL_CAPABLE", out var mmEl))
+                {
+                    var val = mmEl.ValueKind == System.Text.Json.JsonValueKind.True ? "true"
+                        : mmEl.ValueKind == System.Text.Json.JsonValueKind.False ? "false"
+                        : mmEl.GetString();
+                    if (string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) || val == "0")
+                        return (false, "Worker environment disables multimodal image capability (FC_MULTIMODAL_CAPABLE=false).");
+                }
+            }
+            catch { }
+        }
+
+        if (aiState.Observation?.SupportsMultimodal == false)
+            return (false, aiState.Observation.MultimodalReason ?? "Worker AI CLI observation indicates non-multimodal capability.");
+
+        var selectedModel = aiState.Selection?.Model ?? aiState.Observation?.ActiveModel;
+        if (!string.IsNullOrWhiteSpace(selectedModel))
+        {
+            var matchedModel = aiState.Observation?.Models?.FirstOrDefault(m =>
+                string.Equals(m.Id, selectedModel, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.Name, selectedModel, StringComparison.OrdinalIgnoreCase));
+            if (matchedModel?.SupportsMultimodal == false)
+                return (false, $"Selected model '{selectedModel}' does not support multimodal image inputs.");
+
+            var lowerModel = selectedModel.ToLowerInvariant();
+            if (lowerModel.Contains("text-only") || lowerModel.Contains("non-multimodal") || lowerModel.Contains("no-vision"))
+                return (false, $"Selected model '{selectedModel}' is text-only / non-multimodal.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate.SupportedModelsJson) &&
+            candidate.SupportedModelsJson.Contains("non-multimodal", StringComparison.OrdinalIgnoreCase) &&
+            aiState.Observation?.SupportsMultimodal != true)
+        {
+            return (false, "Worker model catalog indicates non-multimodal capability.");
+        }
+
+        var provider = (aiState.Selection?.Provider ?? aiState.Observation?.Provider ?? "").Trim().ToLowerInvariant();
+        if (provider is "agy" or "codex")
+            return (true, $"Provider '{provider}' supports multimodal image inspection.");
+
+        if (aiState.Observation?.SupportsMultimodal == true)
+            return (true, aiState.Observation.MultimodalReason ?? $"Provider '{provider}' supports multimodal image inspection.");
+
+        return (false, $"Provider '{provider}' does not advertise multimodal image inspection capability.");
+    }
+
+    public static async Task<bool> DoesJobRequireMultimodalAsync(
+        FactoryCentralDbContext db,
+        TaskExecution job,
+        CancellationToken ct)
+    {
+        if (job.ExecutionType is not ("feature" or "pr_review" or "review_fix"))
+            return false;
+
+        var ticket = !string.IsNullOrWhiteSpace(job.IssueKey)
+            ? await db.RequirementJiraTickets.AsNoTracking()
+                .Where(t => t.JiraIssueKey == job.IssueKey)
+                .OrderByDescending(t => t.RequirementVersion)
+                .FirstOrDefaultAsync(ct)
+            : null;
+
+        if (ticket is not null)
+        {
+            var artifact = await db.ApprovedDesignArtifacts.AsNoTracking()
+                .Where(a => a.RequirementId == ticket.RequirementId && a.RequirementVersion == ticket.RequirementVersion)
+                .FirstOrDefaultAsync(ct);
+
+            if (artifact is not null)
+            {
+                if (!artifact.HasImageAssets)
+                    return false;
+
+                if (!string.IsNullOrWhiteSpace(artifact.ManifestJson))
+                {
+                    try
+                    {
+                        var manifest = System.Text.Json.JsonSerializer.Deserialize<FactoryCentral.Domain.Execution.DesignArtifactManifest>(
+                            artifact.ManifestJson, FactoryJson.Options);
+                        if (manifest is not null)
+                        {
+                            var boundScreens = manifest.ResolveScreensForTask(ticket.TaskId, null);
+                            return boundScreens.SelectMany(s => s.SafeAssets).Any(a => a.IsRasterImage);
+                        }
+                    }
+                    catch { }
+                }
+
+                return artifact.HasImageAssets;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(job.TaskId))
+        {
+            var jiraTask = await db.JiraTasks.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.Id == job.TaskId || t.IssueKey == job.IssueKey, ct);
+            if (jiraTask is not null && !string.IsNullOrWhiteSpace(jiraTask.PayloadJson))
+            {
+                if (jiraTask.PayloadJson.Contains("DESIGN_SCREENS none", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (jiraTask.PayloadJson.Contains("DESIGN_ARTIFACT_MANIFEST", StringComparison.OrdinalIgnoreCase) ||
+                    jiraTask.PayloadJson.Contains(".png", StringComparison.OrdinalIgnoreCase) ||
+                    jiraTask.PayloadJson.Contains(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                    jiraTask.PayloadJson.Contains(".webp", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static async Task<bool> IsProjectAwaitingReconciliationInDbAsync(
