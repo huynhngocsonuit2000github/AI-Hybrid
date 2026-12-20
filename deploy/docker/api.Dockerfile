@@ -24,7 +24,7 @@ FROM docker:29-cli AS docker-cli
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git openssh-client sqlite3 curl && \
+    apt-get install -y --no-install-recommends git openssh-client sqlite3 curl python3 nodejs && \
     rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /data /data/keys /data/worktrees
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker

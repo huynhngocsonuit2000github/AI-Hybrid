@@ -1,0 +1,36 @@
+name: Factory Central verification
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate design transport (74 PNG / 77 files, recovery and rejection)
+        run: python3 tests/design-bridge/test_bridge.py
+      - name: Backend tests
+        run: dotnet test FactoryCentral.slnx --configuration Release
+      - name: Verify bridge publish output
+        run: |
+          dotnet publish src/FactoryCentral.Api/FactoryCentral.Api.csproj --configuration Release --output "$RUNNER_TEMP/api"
+          test -f "$RUNNER_TEMP/api/DesignBridge/design-artifact-bridge.py"
+          test -f "$RUNNER_TEMP/api/DesignBridge/design-artifacts.cjs"
+          test -f "$RUNNER_TEMP/api/DesignBridge/visual-qa.cjs"
+      - name: Frontend dependencies
+        run: npm ci --prefix src/FactoryCentral.Web --no-audit --no-fund
+      - name: Frontend tests
+        run: npm test --prefix src/FactoryCentral.Web
+      - name: Frontend build
+        run: npm run build --prefix src/FactoryCentral.Web

@@ -52,7 +52,8 @@ export const WORKSPACES: WorkspaceDefinition[] = [
     defaultRoute: '/requirements',
     items: [
       { label: 'Requirements', route: '/requirements' },
-      { label: 'Processing History', route: '/requirements/history' }
+      { label: 'Processing History', route: '/requirements/history' },
+      { label: 'Design Artifacts', route: '/requirements/design-artifacts' }
     ]
   },
   {

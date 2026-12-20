@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using FactoryCentral.Api.Auth;
+using FactoryCentral.Api.DesignBridge;
 using FactoryCentral.Api.Endpoints;
 using FactoryCentral.Api.Realtime;
 using FactoryCentral.Application.Contracts;
@@ -101,6 +102,8 @@ builder.Services.AddSignalR();
 builder.Services.AddSingleton<AdminAccountManager>();
 builder.Services.AddSingleton<IRealtimeNotifier, SignalRRealtimeNotifier>();
 builder.Services.AddSingleton<FactoryVaultRegistry>();
+builder.Services.AddSingleton<DesignUploadService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DesignUploadService>());
 var dockerEndpoint = builder.Configuration["Manager:DockerSocket"]
     ?? builder.Configuration["DOCKER_HOST"]
     ?? (OperatingSystem.IsWindows() ? "npipe://./pipe/docker_engine" : "unix:///var/run/docker.sock");
@@ -318,6 +321,7 @@ app.MapSessionAndSystemEndpoints();
 app.MapWorkerManagerEndpoints();
 app.MapControlCenterEndpoints();
 app.MapRequirementSyncEndpoints();
+app.MapDesignUploadEndpoints();
 app.MapOnboardingEndpoints();
 app.MapKnowledgeSyncEndpoints();
 app.MapDeploymentEndpoints();
